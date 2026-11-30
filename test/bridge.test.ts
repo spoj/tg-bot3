@@ -771,3 +771,18 @@ test("truthful typing indicator polls owned hc terminal while working, skips tim
   // Typing calls must not pollute timeline.jsonl.
   assert.equal(read("timeline.jsonl").filter((r) => r.type === "telegram.sent").length, 0);
 });
+
+test("deliverPending retries transiently when bridge session has not yet caught up to a newly joined member", async (t) => {
+  const { telegram, dir, wait, requests } = setup(t);
+  writeFileSync(path.join(dir, "owner-fail-unknown.json"), JSON.stringify({ spawn1: 2 }));
+
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: { message_id: 501, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 99, text: "brand new topic" },
+  } as any);
+  await wait("owner-calls.jsonl", 1);
+  // Must succeed without posting a "letmeknow bridge failed" error to Telegram.
+  assert.equal(requests.filter(([m]) => m === "sendMessage").length, 0);
+  const remaining = JSON.parse(readFileSync(path.join(dir, "owner-fail-unknown.json"), "utf8"));
+  assert.equal(remaining.spawn1, 0);
+});

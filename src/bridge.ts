@@ -573,12 +573,28 @@ export class Bridge {
       const fp = await this.resolveRecipient(item.conv, item.scope, item.originFp);
       const attach = item.file ? ["--attach", item.file] : [];
       const addr = item.said ? [...(item.originLmk ? ["--reply-to", item.originLmk] : []), "--to", fp] : [];
+      const sendWithJoinRetry = async (args: string[]): Promise<Json> => {
+        const deadline = Date.now() + 15_000;
+        let delayMs = 200;
+        while (true) {
+          try {
+            return await endpoint.call(args, item.payload);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (!/no member of .* has a fingerprint that begins /i.test(msg) || Date.now() >= deadline) {
+              throw error;
+            }
+            await sleep(delayMs, undefined, { signal: this.abort.signal });
+            delayMs = Math.min(delayMs * 2, 1_500);
+          }
+        }
+      };
       let result: Json;
       try {
-        result = await endpoint.call(["send", ...addr, ...attach], item.payload);
+        result = await sendWithJoinRetry(["send", ...addr, ...attach]);
       } catch (error) {
         if (!item.said || !item.originLmk) throw error;
-        result = await endpoint.call(["send", "--to", fp, ...attach], item.payload);
+        result = await sendWithJoinRetry(["send", "--to", fp, ...attach]);
       }
       const binding = this.bindingOfConv.get(conversationKey(item.conv)) ?? this.bindingOfFp.get(`${item.scope}:${fp}`);
       if (binding) binding.lastActiveMs = Date.now();

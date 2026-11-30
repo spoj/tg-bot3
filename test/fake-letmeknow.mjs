@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,18 @@ if (command === "listen") {
 } else if (command === "members") {
   console.log(JSON.stringify({ members: [{ fp: "aaaa1" }, { fp: "aaaa2" }] }));
 } else if (command === "send") {
+  const toIdx = args.indexOf("--to");
+  const targetFp = toIdx >= 0 ? args[toIdx + 1] : undefined;
+  const failFile = state("fail-unknown.json");
+  if (targetFp && existsSync(failFile)) {
+    const counts = JSON.parse(readFileSync(failFile, "utf8"));
+    if ((counts[targetFp] ?? 0) > 0) {
+      counts[targetFp] -= 1;
+      writeFileSync(failFile, JSON.stringify(counts));
+      process.stderr.write(`letmeknow: no member of G_OWNER has a fingerprint that begins ${targetFp}\n`);
+      process.exit(1);
+    }
+  }
   const attach = args.indexOf("--attach");
   const file = args[attach + 1];
   const body = await text(process.stdin);
