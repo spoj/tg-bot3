@@ -7,7 +7,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { GrammyError, InputFile } from "grammy";
 import { Bridge, splitHtml } from "../src/bridge.ts";
 import type { HarnessConfigMap } from "../src/harnesses.ts";
-import type { DeliverMode, HcClient, HcTerminal, SpawnSpec } from "../src/hc.ts";
+import type {
+  DeliverMode,
+  HcClient,
+  HcEventSubscription,
+  HcTerminal,
+  HcWatchEvent,
+  HcWatchOptions,
+  SpawnSpec,
+} from "../src/hc.ts";
 import { Telegram } from "../src/telegram.ts";
 import { Timeline } from "../src/timeline.ts";
 
@@ -28,6 +36,33 @@ class FakeHc implements HcClient {
   nextFp?: (spec: SpawnSpec, n: number) => string;
   nextReceipt?: (spec: SpawnSpec, n: number) => object;
   onSpawn?: (spec: SpawnSpec, n: number, addr: string) => void;
+  watchers = new Set<{ labels: Record<string, string>; onEvent: (ev: HcWatchEvent) => void; closed: boolean }>();
+  watchClosedCount = 0;
+
+  private matches(term: HcTerminal, labels?: Record<string, string>): boolean {
+    if (!labels) return true;
+    for (const [k, v] of Object.entries(labels)) {
+      if (term.labels?.[k] !== v) return false;
+    }
+    return true;
+  }
+
+  setStatus(address: string, state: string | null): void {
+    const term = this.terminals.get(address);
+    if (!term) return;
+    term.status = state ? { state } : null;
+    for (const w of this.watchers) {
+      if (!w.closed && this.matches(term, w.labels)) {
+        w.onEvent({ type: "status", address, status: term.status ? { ...term.status } : null });
+      }
+    }
+  }
+
+  emitEvent(event: HcWatchEvent): void {
+    for (const w of this.watchers) {
+      if (!w.closed) w.onEvent(event);
+    }
+  }
 
   async spawn(spec: SpawnSpec): Promise<string> {
     const n = this.spawns.length + 1;
@@ -37,7 +72,13 @@ class FakeHc implements HcClient {
     const promptContent = promptFile && existsSync(promptFile) ? readFileSync(promptFile, "utf8") : undefined;
     const promptMode = promptFile && existsSync(promptFile) ? statSync(promptFile).mode & 0o777 : undefined;
     this.spawns.push({ addr, spec, fp, promptContent, promptMode });
-    this.terminals.set(addr, { address: addr, state: "live", status: { state: "idle" }, labels: spec.labels });
+    const term: HcTerminal = { address: addr, state: "live", status: { state: "idle" }, labels: spec.labels };
+    this.terminals.set(addr, term);
+    for (const w of this.watchers) {
+      if (!w.closed && this.matches(term, w.labels)) {
+        w.onEvent({ type: "status", address: addr, status: { state: "idle" } });
+      }
+    }
     this.onSpawn?.(spec, n, addr);
     if (spec.readyFile) {
       mkdirSync(path.dirname(spec.readyFile), { recursive: true });
@@ -52,14 +93,53 @@ class FakeHc implements HcClient {
     return this.terminals.get(address) ?? null;
   }
 
+  async listLive(labels?: Record<string, string>): Promise<HcTerminal[]> {
+    return [...this.terminals.values()]
+      .filter((t) => t.state === "live" && this.matches(t, labels))
+      .map((t) => ({ ...t, status: t.status ? { ...t.status } : null }));
+  }
+
+  watchEvents(
+    labels: Record<string, string>,
+    onEvent: (event: HcWatchEvent) => void,
+    options?: HcWatchOptions,
+  ): HcEventSubscription {
+    const entry = { labels, onEvent, closed: false };
+    this.watchers.add(entry);
+    const snapshot = [...this.terminals.values()]
+      .filter((t) => this.matches(t, labels))
+      .map((t) => ({ ...t, status: t.status ? { ...t.status } : null }));
+    queueMicrotask(() => {
+      if (!entry.closed && !options?.signal?.aborted) {
+        onEvent({ type: "snapshot", terminals: snapshot });
+      }
+    });
+    const close = () => {
+      if (entry.closed) return;
+      entry.closed = true;
+      this.watchers.delete(entry);
+      this.watchClosedCount += 1;
+    };
+    options?.signal?.addEventListener("abort", close, { once: true });
+    return { close };
+  }
+
   async isReapable(address: string): Promise<boolean> {
     return this.reapable.has(address);
   }
 
   async killAndRemove(address: string): Promise<void> {
+    const term = this.terminals.get(address);
     this.killed.push(address);
     this.terminals.delete(address);
     this.reapable.delete(address);
+    if (term) {
+      for (const w of this.watchers) {
+        if (!w.closed && this.matches(term, w.labels)) {
+          w.onEvent({ type: "ended", address });
+        }
+      }
+    }
   }
 }
 
@@ -76,6 +156,9 @@ type SetupOptions = {
   apiHook?: (method: string, params: any) => any;
   typingDelayMs?: number;
   typingIntervalMs?: number;
+  typingPostSendDelayMs?: number;
+  initialTerminals?: HcTerminal[];
+  hc?: HcClient;
 };
 
 function setup(t: TestContext, opts: SetupOptions = {}) {
@@ -95,6 +178,8 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
 
   const timeline = new Timeline(state("timeline.jsonl"));
   const hc = new FakeHc();
+  for (const term of opts.initialTerminals ?? []) hc.terminals.set(term.address, term);
+  const hcClient: HcClient = opts.hc ?? hc;
   let bridge!: Bridge;
   const telegram = new Telegram({
     token: "1:x",
@@ -138,12 +223,13 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
       readyTimeoutMs: 5_000,
       typingDelayMs: opts.typingDelayMs ?? 0,
       typingIntervalMs: opts.typingIntervalMs ?? 0,
+      typingPostSendDelayMs: opts.typingPostSendDelayMs,
       agyBrainDir: opts.agyBrainDir ?? path.join(dir, "brain"),
       codexSessionsDir: opts.codexSessionsDir ?? path.join(dir, "codex-sessions"),
     },
     dir,
     telegram,
-    hc,
+    hcClient,
   );
   timeline.subscribe((record) => bridge.handleRecord(record));
   t.after(async () => {
@@ -314,11 +400,18 @@ test("multi-chat isolation: owner spawns in G_OWNER, Daisy spawns in G_LOCAL, bu
 
 test("all 4 harness presets via /new <harness>, savedFp reuse on resume, discovery for agy/codex, and /new persistence across restart", async (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), "tg-bot3-harnesses-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const brainDir = path.join(dir, "brain");
   const codexDir = path.join(dir, "codex-sessions");
 
-  const env1 = setup(t, { dir, agyBrainDir: brainDir, codexSessionsDir: codexDir });
+  let env1: ReturnType<typeof setup> | undefined;
+  let env2: ReturnType<typeof setup> | undefined;
+  t.after(async () => {
+    await env1?.bridge.stop();
+    await env2?.bridge.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  env1 = setup(t, { dir, agyBrainDir: brainDir, codexSessionsDir: codexDir });
 
   // 1. Default agy in topic 100 -> simulate AGY creating transcript with marker -> reapIdle discovers resumeId -> resume reuses resumeId AND savedFp.
   const agyUuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -428,7 +521,7 @@ test("all 4 harness presets via /new <harness>, savedFp reuse on resume, discove
   await env1.bridge.stop();
 
   // Restart bridge on the same state directory -> pending codex choice survives!
-  const env2 = setup(t, { dir, agyBrainDir: brainDir, codexSessionsDir: codexDir });
+  env2 = setup(t, { dir, agyBrainDir: brainDir, codexSessionsDir: codexDir });
   const codexUuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   env2.hc.onSpawn = (spec) => {
     if (spec.labels.harness === "codex" && spec.argv[1] !== "resume") {
@@ -725,7 +818,7 @@ test("splitHtml keeps tags, entities, and surrogate pairs intact across chunks",
   assert.equal(emojiChunks.join(""), emoji);
 });
 
-test("truthful typing indicator polls owned hc terminal while working, skips timeline, and ignores idle/remote sessions", async (t) => {
+test("hc-driven typing ignores remote/idle sessions, survives slow catch-up and working->done->working dips, and handles pre-bind working", async (t) => {
   const { telegram, hc, wait, waitReq, requests, read } = setup(t, {
     entries: [{ topic: 9, fp: REMOTE_FP }],
     typingDelayMs: 30,
@@ -750,26 +843,189 @@ test("truthful typing indicator polls owned hc terminal while working, skips tim
   await sleep(90);
   assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 0);
 
-  // 3. Owned topic flips to working -> sends typing repeatedly while working, then stops when done.
-  const term = hc.terminals.get("t1")!;
+  // 3. Owned topic becoming working AFTER > typingDelayMs (slow debounce/catch-up) STILL starts typing!
   await telegram.bot.handleUpdate({
     update_id: 3,
     message: { message_id: 403, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 88, text: "slow task" },
   } as any);
   await wait("owner-calls.jsonl", 3);
-  term.status = { state: "working" };
-  await waitReq(2);
-  const typingBeforeDone = requests.filter(([m]) => m === "sendChatAction");
-  assert.ok(typingBeforeDone.length >= 2);
-  assert.deepEqual(typingBeforeDone[0], ["sendChatAction", { chat_id: OWNER_CHAT, message_thread_id: 88, action: "typing" }]);
+  await sleep(80); // > typingDelayMs (30ms)
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 0);
 
-  term.status = { state: "done" };
+  hc.setStatus("t1", "working");
+  await waitReq(2);
+  const phase1Typing = requests.filter(([m]) => m === "sendChatAction");
+  assert.ok(phase1Typing.length >= 2);
+  assert.deepEqual(phase1Typing[0], ["sendChatAction", { chat_id: OWNER_CHAT, message_thread_id: 88, action: "typing" }]);
+
+  // 4. Dipping working -> done -> working (boot gap / subagent / peer wakeup) stops during done and resumes on second working phase!
+  hc.setStatus("t1", "done");
+  await sleep(20);
+  const countDuringDone = requests.filter(([m]) => m === "sendChatAction").length;
   await sleep(100);
-  const countAfterStop = requests.filter(([m]) => m === "sendChatAction").length;
-  await sleep(100);
-  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, countAfterStop);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, countDuringDone);
+
+  // Second working phase with NO new Telegram message:
+  hc.setStatus("t1", "working");
+  await waitReq(countDuringDone + 2);
+  const phase2Typing = requests.filter(([m]) => m === "sendChatAction");
+  assert.ok(phase2Typing.length >= countDuringDone + 2);
+  assert.deepEqual(phase2Typing.at(-1), ["sendChatAction", { chat_id: OWNER_CHAT, message_thread_id: 88, action: "typing" }]);
+
+  hc.setStatus("t1", "done");
+
+  // 5. Cold-boot race: terminal flips to working inside onSpawn BEFORE bind is recorded -> starts typing once bind lands.
+  const countBeforeTopic89 = requests.filter(([m]) => m === "sendChatAction").length;
+  hc.onSpawn = (_spec, _n, addr) => {
+    hc.setStatus(addr, "working");
+  };
+  await telegram.bot.handleUpdate({
+    update_id: 4,
+    message: { message_id: 404, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 89, text: "cold boot busy" },
+  } as any);
+  await wait("owner-calls.jsonl", 4);
+  await waitReq(countBeforeTopic89 + 2);
+  const topic89Typing = requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 89);
+  assert.ok(topic89Typing.length >= 2);
+  hc.setStatus("t2", "done");
+
   // Typing calls must not pollute timeline.jsonl.
   assert.equal(read("timeline.jsonl").filter((r) => r.type === "telegram.sent").length, 0);
+});
+
+test("pre-existing busy owned binding resumes typing on bridge start, and reap/unbind/stop terminate typing cleanly", async (t) => {
+  const { telegram, bridge, hc, waitReq, requests } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 71 }, fp: "busy_fp_71", scope: "owner", owned: true, harness: "agy", hc: "t71" },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 72 }, fp: "busy_fp_72", scope: "owner", owned: true, harness: "agy", hc: "t72" },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 73 }, fp: "remote_fp_73", scope: "owner", owned: false, hc: "t73" },
+    ],
+    initialTerminals: [
+      { address: "t71", state: "live", status: { state: "working" }, labels: { owner: "tg-bot3", bot: "test" } },
+      { address: "t72", state: "live", status: { state: "working" }, labels: { owner: "tg-bot3", bot: "test" } },
+      { address: "t73", state: "live", status: { state: "working" }, labels: { owner: "tg-bot3", bot: "test" } },
+      { address: "t_fin", state: "finished", status: { state: "working" }, labels: { owner: "tg-bot3", bot: "test" } },
+    ],
+    typingIntervalMs: 40,
+  });
+
+  // 1. Both pre-existing busy owned topics immediately emit typing on bridge.start() with no incoming Telegram message; unowned topic 73 never does.
+  await waitReq(4);
+  assert.ok(requests.some(([m, p]) => m === "sendChatAction" && p.message_thread_id === 71));
+  assert.ok(requests.some(([m, p]) => m === "sendChatAction" && p.message_thread_id === 72));
+  assert.equal(requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 73).length, 0);
+  assert.equal(hc.watchers.size, 1);
+
+  // 2. Reaping topic 71 stops its typing while topic 72 keeps typing.
+  hc.reapable.add("t71");
+  await bridge.reapIdle(Date.now() + 2_000);
+  await sleep(20);
+  const t71AfterReap = requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 71).length;
+  const t72BeforeWait = requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 72).length;
+  await sleep(100);
+  assert.equal(requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 71).length, t71AfterReap);
+  assert.ok(requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 72).length > t72BeforeWait);
+
+  // 3. Unbinding topic 72 via /new stops its typing cleanly.
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: { message_id: 901, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 72, text: "/new", entities: [{ type: "bot_command", offset: 0, length: 4 }] },
+  } as any);
+  await sleep(20);
+  const t72AfterUnbind = requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 72).length;
+  await sleep(100);
+  assert.equal(requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 72).length, t72AfterUnbind);
+
+  // 4. Stopping the bridge closes hc event subscriptions cleanly.
+  await bridge.stop();
+  assert.equal(hc.watchers.size, 0);
+  assert.equal(hc.watchClosedCount, 1);
+});
+
+test("typing handles outbound replies cleanly (no phantom flash on final reply, resumes on ongoing work) and resyncs on missed/fallback", async (t) => {
+  const { hc, lmkEvent, waitReq, requests } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 81 }, fp: "owned_81", scope: "owner", owned: true, harness: "agy", hc: "t81" },
+    ],
+    initialTerminals: [
+      { address: "t81", state: "live", status: { state: "idle" }, labels: { owner: "tg-bot3", bot: "test" } },
+    ],
+    typingIntervalMs: 120,
+    typingPostSendDelayMs: 90,
+  });
+
+  // 1. Working -> sends typing #1 -> outbound final reply pushes next tick out by postSendDelayMs -> terminal goes done before tick -> no phantom typing!
+  hc.setStatus("t81", "working");
+  await waitReq(1);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 1);
+
+  await sleep(50);
+  lmkEvent("owner", "final-1", "owned_81", { content: "final answer" });
+  await waitReq(2); // sendMessage arrives
+  assert.equal(requests[1]![0], "sendMessage");
+
+  // Wait 40ms (still < 90ms post-send delay) and go done -> no typing after sendMessage!
+  await sleep(40);
+  hc.setStatus("t81", "done");
+  await sleep(120);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 1);
+
+  // 2. Working -> sends progress update and STAYS working -> typing resumes after postSendDelayMs!
+  hc.setStatus("t81", "working");
+  await waitReq(3); // typing #2
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 2);
+
+  lmkEvent("owner", "prog-1", "owned_81", { content: "still working..." });
+  await waitReq(4); // sendMessage
+  assert.equal(requests[3]![0], "sendMessage");
+
+  await waitReq(5); // typing #3 resumes while still working
+  assert.equal(requests[4]![0], "sendChatAction");
+
+  // 3. Missed event triggers listLive resync and catches status change even without a status event.
+  hc.terminals.get("t81")!.status = { state: "done" };
+  hc.emitEvent({ type: "missed" });
+  await sleep(30);
+  const countAfterMissedDone = requests.filter(([m]) => m === "sendChatAction").length;
+  await sleep(160);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, countAfterMissedDone);
+});
+
+test("typing falls back to hc.get polling when watchEvents and listLive are not provided", async (t) => {
+  const terminals = new Map<string, HcTerminal>([
+    ["t5", { address: "t5", state: "live", status: { state: "idle" }, labels: { owner: "tg-bot3", bot: "test" } }],
+  ]);
+  const minimalHc: HcClient = {
+    async spawn() { throw new Error("not used"); },
+    async get(addr) { return terminals.get(addr) ?? null; },
+    async isReapable() { return false; },
+    async killAndRemove() {},
+  };
+
+  const { waitReq, requests } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 55 }, fp: "fp55", scope: "owner", owned: true, harness: "agy", hc: "t5" },
+    ],
+    hc: minimalHc,
+    typingIntervalMs: 35,
+  });
+
+  await sleep(60);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 0);
+
+  terminals.get("t5")!.status = { state: "working" };
+  await waitReq(2);
+  assert.ok(requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 55).length >= 2);
+
+  terminals.get("t5")!.status = { state: "done" };
+  await sleep(60);
+  const pausedCount = requests.filter(([m]) => m === "sendChatAction").length;
+  await sleep(80);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, pausedCount);
+
+  terminals.get("t5")!.status = { state: "working" };
+  await waitReq(pausedCount + 1);
+  assert.ok(requests.filter(([m]) => m === "sendChatAction").length >= pausedCount + 1);
 });
 
 test("deliverPending retries transiently when bridge session has not yet caught up to a newly joined member", async (t) => {

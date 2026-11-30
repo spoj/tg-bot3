@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   discoverResumeId,
   formatLaunchMarker,
@@ -10,7 +11,7 @@ import {
   sanitizeConvFilename,
   tomlString,
 } from "../src/harnesses.ts";
-import { Hc } from "../src/hc.ts";
+import { Hc, type HcWatchEvent } from "../src/hc.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -310,4 +311,128 @@ console.log(JSON.stringify({ address: "t99" }));
   assert.equal(calls[2]![calls[2]!.indexOf("--deliver") + 1], "always");
   assert.equal(calls[2]!.includes("--session"), false);
   assert.deepEqual(calls[2]!.slice(calls[2]!.indexOf("--")), ["--", "pi", "--session-id", "u1"]);
+});
+
+test("Hc.listLive normalizes string statuses and Hc.watchEvents parses snapshots, events, seq filtering, missed, reconnect, and clean close", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tg-bot3-hc-events-"));
+  const callsPath = path.join(dir, "hc-calls.jsonl");
+  const counterPath = path.join(dir, "events-count.txt");
+  const fakeHc = path.join(dir, "fake-hc");
+  writeFileSync(
+    fakeHc,
+    `#!/usr/bin/env node
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n");
+
+if (args[0] === "ls") {
+  console.log(JSON.stringify({
+    hidden_finished: 1,
+    terminals: [
+      { address: "t1", state: "live", status: "working", name: "tg-10-1" },
+      { address: "t2", state: "live", status: "done", name: "tg-10-2" },
+      { address: "t3", state: "live", status: null, name: "tg-10-3" },
+    ],
+  }));
+  process.exit(0);
+}
+
+if (args[0] === "events") {
+  const count = (existsSync(${JSON.stringify(counterPath)}) ? Number(readFileSync(${JSON.stringify(counterPath)}, "utf8")) : 0) + 1;
+  writeFileSync(${JSON.stringify(counterPath)}, String(count));
+  if (count === 1) {
+    // Emit initial snapshot (including finished terminal), stale seq event (ignored), live status, missed, then exit unexpectedly!
+    console.log(JSON.stringify({
+      channel: null,
+      seq: 10,
+      terminals: [
+        { address: "t1", state: "live", status: { app: "antigravity", state: "working" } },
+        { address: "t_old", state: "finished", status: null },
+      ],
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: { seq: 10, terminal: "t1", type: "status", data: { status: { state: "done" } } },
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: { seq: 11, terminal: "t2", type: "status", data: { status: { state: "working" } } },
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "missed",
+      params: {},
+    }));
+    setTimeout(() => process.exit(1), 20);
+  } else {
+    // Second connection after reconnect: emit fresh snapshot, finished event, and stay open until SIGTERM.
+    console.log(JSON.stringify({
+      channel: null,
+      seq: 20,
+      terminals: [
+        { address: "t2", state: "live", status: { state: "working" } },
+      ],
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: { seq: 21, terminal: "t2", type: "finished", data: { exit_code: 0 } },
+    }));
+    setInterval(() => {}, 10_000);
+  }
+}
+`,
+  );
+  chmodSync(fakeHc, 0o755);
+
+  const hc = new Hc(fakeHc, "hc-lmk");
+  const live = await hc.listLive({ owner: "tg-bot3", bot: "tg-bot" });
+  assert.deepEqual(
+    live.map((term) => ({ address: term.address, state: term.state, status: term.status })),
+    [
+      { address: "t1", state: "live", status: { state: "working" } },
+      { address: "t2", state: "live", status: { state: "done" } },
+      { address: "t3", state: "live", status: null },
+    ],
+  );
+
+  const events: HcWatchEvent[] = [];
+  const errors: unknown[] = [];
+  const sub = hc.watchEvents(
+    { owner: "tg-bot3", bot: "tg-bot" },
+    (ev) => events.push(ev),
+    { onError: (err) => errors.push(err), reconnectBaseMs: 30, reconnectMaxMs: 60 },
+  );
+  t.after(async () => {
+    await sub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Wait for initial connection + unexpected exit + reconnect snapshot + finished event.
+  for (let i = 0; i < 200; i++) {
+    if (events.some((e) => e.type === "ended" && e.address === "t2")) break;
+    await sleep(15);
+  }
+
+  assert.equal(errors.length, 1);
+  // First snapshot had t1 working & t_old finished; seq 10 stale done for t1 must be ignored!
+  assert.equal(events[0]?.type, "snapshot");
+  assert.deepEqual(
+    events.filter((e) => e.type !== "snapshot"),
+    [
+      { type: "status", address: "t2", status: { state: "working" } },
+      { type: "missed" },
+      { type: "disconnected" },
+      { type: "ended", address: "t2" },
+    ],
+  );
+  assert.equal(events.filter((e) => e.type === "snapshot").length, 2);
+
+  await sub.close();
+  const calls = readFileSync(callsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+  assert.deepEqual(calls[0], ["ls", "--json", "--label", "owner=tg-bot3", "--label", "bot=tg-bot"]);
+  assert.deepEqual(calls[1], ["events", "--json", "--label", "owner=tg-bot3", "--label", "bot=tg-bot"]);
+  assert.deepEqual(calls[2], ["events", "--json", "--label", "owner=tg-bot3", "--label", "bot=tg-bot"]);
 });

@@ -15,7 +15,13 @@ import {
   sanitizeConvFilename,
   type HarnessConfigMap,
 } from "./harnesses.ts";
-import type { DeliverMode, HcClient } from "./hc.ts";
+import {
+  extractStatusState,
+  type DeliverMode,
+  type HcClient,
+  type HcEventSubscription,
+  type HcWatchEvent,
+} from "./hc.ts";
 import { MEDIA_FIELDS, type ResetResult, type Telegram } from "./telegram.ts";
 import { conversation, conversationKey, type Conversation, type TimelineRecord } from "./timeline.ts";
 
@@ -38,6 +44,7 @@ export type BridgeConfig = {
   readyTimeoutMs?: number;
   typingDelayMs?: number;
   typingIntervalMs?: number;
+  typingPostSendDelayMs?: number;
   agyBrainDir?: string;
   codexSessionsDir?: string;
 };
@@ -74,9 +81,26 @@ const POLLING_METHODS = new Set(["getUpdates", "setWebhook", "deleteWebhook", "l
 const DEFAULT_IDLE_MS = 60 * 60_000;
 const DEFAULT_REAP_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_READY_TIMEOUT_MS = 90_000;
-const DEFAULT_TYPING_DELAY_MS = 3_000;
 const DEFAULT_TYPING_INTERVAL_MS = 4_500;
+const DEFAULT_TYPING_POST_SEND_MS = 2_000;
+const DEFAULT_TYPING_FALLBACK_POLL_MS = 1_000;
 const HTML_TAG_RE = /<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?\/?>/g;
+
+type TypingEntry = {
+  conv: Conversation;
+  hc: string;
+  timer?: NodeJS.Timeout;
+  inFlight: boolean;
+  stopped: boolean;
+};
+
+function clearsTelegramTyping(method: string): boolean {
+  return (method.startsWith("send") && method !== "sendChatAction")
+    || method === "copyMessage"
+    || method === "copyMessages"
+    || method === "forwardMessage"
+    || method === "forwardMessages";
+}
 
 export function splitHtml(html: string, maxLen = 4096): string[] {
   if (html.length <= maxLen) return [html];
@@ -367,7 +391,15 @@ export class Bridge {
   private readonly pollOf = new Map<string, PollEntry>();
   private readonly pending = new Map<number, PendingItem>();
   private readonly queues = new Map<string, Promise<void>>();
-  private readonly typingWatchers = new Map<string, AbortController>();
+  private started = false;
+  private readonly workingTerminals = new Set<string>();
+  private readonly typingActive = new Map<string, TypingEntry>();
+  private readonly typingNextAt = new Map<string, number>();
+  private hcEventsSub?: HcEventSubscription;
+  private typingPollTimer?: NodeJS.Timeout;
+  private hcEventEpoch = 0;
+  private resyncInFlight = false;
+  private resyncQueued = false;
   private reapTimer?: NodeJS.Timeout;
 
   constructor(config: BridgeConfig, stateDir: string, telegram: Telegram, hc: HcClient) {
@@ -400,8 +432,10 @@ export class Bridge {
   }
 
   start(): void {
+    this.started = true;
     this.endpoints.owner!.start();
     this.endpoints.local?.start();
+    this.startTypingTracker();
     const interval = this.config.reapIntervalMs ?? DEFAULT_REAP_INTERVAL_MS;
     if (interval > 0) {
       this.reapTimer = setInterval(() => void this.reapIdle().catch((err) => this.report(err)), interval);
@@ -413,9 +447,17 @@ export class Bridge {
   }
 
   async stop(): Promise<void> {
+    this.started = false;
     this.abort.abort();
     if (this.reapTimer) clearInterval(this.reapTimer);
+    this.stopFallbackTypingPoll();
+    for (const key of [...this.typingActive.keys()]) this.stopTyping(key);
+    this.workingTerminals.clear();
+    this.typingNextAt.clear();
+    const eventsSub = this.hcEventsSub;
+    this.hcEventsSub = undefined;
     await Promise.all([
+      eventsSub?.close(),
       this.endpoints.owner?.stop(),
       this.endpoints.local?.stop(),
     ]);
@@ -602,7 +644,13 @@ export class Bridge {
         this.record({ chat: item.conv.chat_id, tg: item.tgMessageId, lmk: result.id, scope: item.scope });
       }
       this.record({ delivered: item.seq });
-      if (item.said && binding?.owned && binding.hc) this.watchTyping(item.conv, binding.hc);
+      if (item.said && binding?.owned) {
+        const key = conversationKey(binding.conv);
+        if (!this.typingActive.has(key)) this.typingNextAt.delete(key);
+        if (binding.hc && !this.hcEventsSub && this.typingIntervalMs() > 0) {
+          void this.resyncWorkingTerminals();
+        }
+      }
     } catch (error) {
       this.report(error);
       this.record({ delivered: item.seq, error: (error as Error).message });
@@ -615,47 +663,248 @@ export class Bridge {
     }
   }
 
-  private stopTyping(key: string): void {
-    const prev = this.typingWatchers.get(key);
-    if (prev) {
-      prev.abort();
-      this.typingWatchers.delete(key);
+  private typingIntervalMs(): number {
+    return this.config.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
+  }
+
+  private startTypingTracker(): void {
+    if (this.typingIntervalMs() <= 0 || this.abort.signal.aborted) return;
+    const labels = { owner: "tg-bot3", bot: this.config.botLabel };
+    if (this.hc.watchEvents) {
+      try {
+        this.hcEventsSub = this.hc.watchEvents(
+          labels,
+          (event) => this.handleHcEvent(event),
+          { signal: this.abort.signal, onError: (err) => this.report(err) },
+        );
+        return;
+      } catch (error) {
+        this.report(error);
+      }
+    }
+    void this.resyncWorkingTerminals();
+    this.startFallbackTypingPoll();
+  }
+
+  private startFallbackTypingPoll(): void {
+    const intervalMs = this.typingIntervalMs();
+    if (intervalMs <= 0 || this.typingPollTimer || this.abort.signal.aborted) return;
+    const pollMs = Math.max(10, Math.min(intervalMs, DEFAULT_TYPING_FALLBACK_POLL_MS));
+    this.typingPollTimer = setInterval(() => {
+      void this.resyncWorkingTerminals();
+    }, pollMs);
+    this.typingPollTimer.unref();
+  }
+
+  private stopFallbackTypingPoll(): void {
+    if (this.typingPollTimer) {
+      clearInterval(this.typingPollTimer);
+      this.typingPollTimer = undefined;
     }
   }
 
-  private watchTyping(conv: Conversation, hcAddr: string): void {
-    const intervalMs = this.config.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
-    if (intervalMs <= 0) return;
-    const delayMs = this.config.typingDelayMs ?? DEFAULT_TYPING_DELAY_MS;
-    const key = conversationKey(conv);
-    this.stopTyping(key);
-    const localAbort = new AbortController();
-    this.typingWatchers.set(key, localAbort);
-    const signal = AbortSignal.any([this.abort.signal, localAbort.signal]);
-    const isWorking = async (): Promise<boolean> => {
-      const binding = this.bindingOfConv.get(key);
-      if (!binding?.owned || binding.hc !== hcAddr) return false;
-      const term = await this.hc.get(hcAddr).catch(() => null);
-      return term?.state === "live" && term.status?.state === "working";
+  private handleHcEvent(event: HcWatchEvent): void {
+    if (!this.started || this.abort.signal.aborted) return;
+    switch (event.type) {
+      case "snapshot":
+        this.hcEventEpoch += 1;
+        this.stopFallbackTypingPoll();
+        this.workingTerminals.clear();
+        for (const term of event.terminals) {
+          if (term.state === "live" && extractStatusState(term.status) === "working") {
+            this.workingTerminals.add(term.address);
+          }
+        }
+        this.syncAllTyping();
+        return;
+      case "status":
+        this.hcEventEpoch += 1;
+        if (extractStatusState(event.status) === "working") this.workingTerminals.add(event.address);
+        else this.workingTerminals.delete(event.address);
+        this.syncTypingForHc(event.address);
+        return;
+      case "ended":
+        this.hcEventEpoch += 1;
+        this.workingTerminals.delete(event.address);
+        this.syncTypingForHc(event.address);
+        return;
+      case "missed":
+        void this.resyncWorkingTerminals();
+        return;
+      case "disconnected":
+        void this.resyncWorkingTerminals();
+        this.startFallbackTypingPoll();
+        return;
+    }
+  }
+
+  private async resyncWorkingTerminals(): Promise<void> {
+    if (!this.started || this.abort.signal.aborted || this.typingIntervalMs() <= 0) return;
+    if (this.resyncInFlight) {
+      this.resyncQueued = true;
+      return;
+    }
+    this.resyncInFlight = true;
+    try {
+      do {
+        this.resyncQueued = false;
+        const epoch = this.hcEventEpoch;
+        const labels = { owner: "tg-bot3", bot: this.config.botLabel };
+        try {
+          const nextWorking = new Set<string>();
+          if (this.hc.listLive) {
+            const live = await this.hc.listLive(labels, this.abort.signal);
+            for (const term of live) {
+              if (term.state === "live" && extractStatusState(term.status) === "working") {
+                nextWorking.add(term.address);
+              }
+            }
+          } else {
+            const addrs = new Set<string>();
+            for (const binding of this.bindingOfConv.values()) {
+              if (binding.owned && binding.hc) addrs.add(binding.hc);
+            }
+            await Promise.all([...addrs].map(async (addr) => {
+              const term = await this.hc.get(addr);
+              if (term?.state === "live" && extractStatusState(term.status) === "working") {
+                nextWorking.add(addr);
+              }
+            }));
+          }
+          if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) continue;
+          this.workingTerminals.clear();
+          for (const addr of nextWorking) this.workingTerminals.add(addr);
+          this.syncAllTyping();
+        } catch (error) {
+          if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) continue;
+          this.workingTerminals.clear();
+          this.syncAllTyping();
+          this.report(error);
+        }
+      } while (this.resyncQueued && !this.abort.signal.aborted);
+    } finally {
+      this.resyncInFlight = false;
+    }
+  }
+
+  private syncAllTyping(): void {
+    if (!this.started || this.typingIntervalMs() <= 0) return;
+    for (const key of this.bindingOfConv.keys()) this.syncTypingForConv(key);
+    for (const key of [...this.typingActive.keys()]) {
+      if (!this.bindingOfConv.has(key)) this.stopTyping(key);
+    }
+  }
+
+  private syncTypingForHc(addr: string): void {
+    if (!this.started || this.typingIntervalMs() <= 0) return;
+    for (const [key, binding] of this.bindingOfConv) {
+      if (binding.owned && binding.hc === addr) this.syncTypingForConv(key);
+    }
+    for (const [key, entry] of [...this.typingActive]) {
+      if (entry.hc === addr) this.syncTypingForConv(key);
+    }
+  }
+
+  private syncTypingForConv(key: string): void {
+    if (!this.started || this.typingIntervalMs() <= 0 || this.abort.signal.aborted) return;
+    const binding = this.bindingOfConv.get(key);
+    const shouldType = Boolean(binding?.owned && binding.hc && this.workingTerminals.has(binding.hc));
+    const existing = this.typingActive.get(key);
+    if (!shouldType) {
+      if (existing) this.stopTyping(key);
+      return;
+    }
+    const hcAddr = binding!.hc!;
+    if (existing) {
+      if (existing.hc === hcAddr) return;
+      this.stopTyping(key);
+    }
+    const entry: TypingEntry = {
+      conv: binding!.conv,
+      hc: hcAddr,
+      inFlight: false,
+      stopped: false,
     };
-    void (async () => {
-      try {
-        let working = await isWorking();
-        if (!working && delayMs > 0) {
-          await sleep(delayMs, undefined, { signal });
-          working = await isWorking();
-        }
-        while (working && !signal.aborted) {
-          await this.telegram.sendTyping(conv);
-          await sleep(intervalMs, undefined, { signal });
-          working = await isWorking();
-        }
-      } catch {
-        // Aborted by shutdown, unbind, reap, or superseded by a newer delivery.
-      } finally {
-        if (this.typingWatchers.get(key) === localAbort) this.typingWatchers.delete(key);
-      }
-    })();
+    this.typingActive.set(key, entry);
+    this.scheduleTyping(key, entry);
+  }
+
+  private stopTyping(key: string): void {
+    const prev = this.typingActive.get(key);
+    if (!prev) return;
+    prev.stopped = true;
+    if (prev.timer) {
+      clearTimeout(prev.timer);
+      prev.timer = undefined;
+    }
+    this.typingActive.delete(key);
+  }
+
+  private scheduleTyping(key: string, entry: TypingEntry): void {
+    if (entry.stopped || entry.inFlight || this.abort.signal.aborted) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    const nextAt = this.typingNextAt.get(key) ?? 0;
+    const delay = nextAt - Date.now();
+    if (delay <= 0) {
+      void this.tickTyping(key, entry);
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      void this.tickTyping(key, entry);
+    }, delay);
+    entry.timer.unref();
+  }
+
+  private async tickTyping(key: string, entry: TypingEntry): Promise<void> {
+    const intervalMs = this.typingIntervalMs();
+    if (intervalMs <= 0 || entry.stopped || entry.inFlight || this.abort.signal.aborted) return;
+    if (this.typingActive.get(key) !== entry) return;
+    const binding = this.bindingOfConv.get(key);
+    if (!binding?.owned || binding.hc !== entry.hc || !this.workingTerminals.has(entry.hc)) {
+      this.stopTyping(key);
+      return;
+    }
+    const now = Date.now();
+    const nextAt = this.typingNextAt.get(key) ?? 0;
+    if (now < nextAt) {
+      this.scheduleTyping(key, entry);
+      return;
+    }
+    entry.inFlight = true;
+    this.typingNextAt.set(key, now + intervalMs);
+    try {
+      await this.telegram.sendTyping(entry.conv);
+    } finally {
+      entry.inFlight = false;
+    }
+    if (entry.stopped || this.abort.signal.aborted || this.typingActive.get(key) !== entry) return;
+    const latest = this.bindingOfConv.get(key);
+    if (!latest?.owned || latest.hc !== entry.hc || !this.workingTerminals.has(entry.hc)) {
+      this.stopTyping(key);
+      return;
+    }
+    const after = Date.now();
+    const target = this.typingNextAt.get(key) ?? (after + intervalMs);
+    if (target <= after) {
+      this.typingNextAt.set(key, after + Math.min(intervalMs, 50));
+    }
+    this.scheduleTyping(key, entry);
+  }
+
+  private noteOutboundTypingClear(conv: Conversation): void {
+    const intervalMs = this.typingIntervalMs();
+    if (!this.started || intervalMs <= 0 || this.abort.signal.aborted) return;
+    const key = conversationKey(conv);
+    const binding = this.bindingOfConv.get(key);
+    if (!binding?.owned) return;
+    const postSendDelayMs = Math.max(0, this.config.typingPostSendDelayMs ?? Math.min(intervalMs, DEFAULT_TYPING_POST_SEND_MS));
+    this.typingNextAt.set(key, Date.now() + postSendDelayMs);
+    const active = this.typingActive.get(key);
+    if (active) this.scheduleTyping(key, active);
   }
 
   private maybeDiscoverResumeId(binding: Binding): void {
@@ -969,6 +1218,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
           if (binding) this.record({ unbind: binding.conv });
           return this.telegram.send(conversation(this.config.owner.chat, await this.createOwnerTopic(from)), request, { raw: true });
         });
+        if (clearsTelegramTyping(request.method)) this.noteOutboundTypingClear(target);
 
         const foreignTopic = explicitThread && (!binding || (request.message_thread_id ?? 0) !== (binding.conv.message_thread_id ?? 0));
         if (!foreignTopic) this.recordTelegramResult(allowedChat, scope, id, from, result);
@@ -994,12 +1244,14 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       const target = binding?.conv ?? conversation(this.config.owner.chat, await this.createOwnerTopic(from));
       const sendOrdinary = async (req: Json, raw = false) => {
         const withReply = replyParams ? { reply_parameters: replyParams, ...req } : req;
-        return this.sendWithHtmlFallback(target, withReply, raw).catch(async (error: Error) => {
+        const sent = await this.sendWithHtmlFallback(target, withReply, raw).catch(async (error: Error) => {
           if (scope !== "owner" || binding?.owned || !/message thread not found/.test(error.message)) throw error;
           if (binding) this.record({ unbind: binding.conv });
           const freshTarget = conversation(this.config.owner.chat, await this.createOwnerTopic(from));
           return this.sendWithHtmlFallback(freshTarget, withReply, raw);
         });
+        this.noteOutboundTypingClear(target);
+        return sent;
       };
 
       const trimmed = content.trim();
@@ -1069,6 +1321,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     if ("unbind" in entry) {
       const key = conversationKey(entry.unbind);
       this.stopTyping(key);
+      this.typingNextAt.delete(key);
       const prev = this.bindingOfConv.get(key);
       if (prev) {
         this.bindingOfConv.delete(key);
@@ -1079,9 +1332,9 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     }
     if ("reaped" in entry) {
       const key = conversationKey(entry.reaped);
-      this.stopTyping(key);
       const prev = this.bindingOfConv.get(key);
       if (prev && (!entry.hc || prev.hc === entry.hc)) prev.hc = undefined;
+      this.syncTypingForConv(key);
       return;
     }
     if ("nextHarness" in entry) {
@@ -1139,6 +1392,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         this.ownedConvByFp.set(`${scope}:${entry.fp}`, conv);
         this.pendingHarness.delete(key);
       }
+      this.syncTypingForConv(key);
       return;
     }
     // Legacy entries from pre-unification lmk-state.jsonl:
