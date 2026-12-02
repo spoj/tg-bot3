@@ -456,7 +456,6 @@ export class Bridge {
     this.startTypingTracker();
     const interval = this.config.reapIntervalMs ?? DEFAULT_REAP_INTERVAL_MS;
     if (interval > 0) {
-      void this.reapIdle().catch((err) => this.report(err));
       this.reapTimer = setInterval(() => void this.reapIdle().catch((err) => this.report(err)), interval);
       this.reapTimer.unref();
     }
@@ -608,19 +607,13 @@ export class Bridge {
     for (const binding of [...this.bindingOfConv.values()]) {
       if (this.abort.signal.aborted) return;
       if (!binding.owned || !binding.hc) continue;
-      const endpoint = this.endpoints[binding.scope];
-      const knownMatch = Boolean(endpoint && binding.group && binding.group === endpoint.group);
-      if (knownMatch && now - binding.lastActiveMs < idleMs) continue;
+      if (now - binding.lastActiveMs < idleMs) continue;
       const addr = binding.hc;
       await this.enqueue(binding.conv, async () => {
         if (this.abort.signal.aborted) return;
         const current = this.bindingOfConv.get(conversationKey(binding.conv));
         if (!current || !current.owned || current.hc !== addr) return;
-        const ep = this.endpoints[current.scope];
-        const alive = await this.hc.get(addr);
-        if (!alive || alive.state !== "live") return;
-        const mismatch = Boolean(ep && this.isGroupMismatch(current, ep.group, alive));
-        if (!mismatch && now - current.lastActiveMs < idleMs) return;
+        if (now - current.lastActiveMs < idleMs) return;
         if (!(await this.hc.isReapable(addr))) return;
         this.maybeDiscoverResumeId(current);
         await this.hc.killAndRemove(addr);

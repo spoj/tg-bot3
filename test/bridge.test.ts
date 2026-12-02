@@ -1045,7 +1045,7 @@ test("deliverPending retries transiently when bridge session has not yet caught 
   assert.equal(remaining.spawn1, 0);
 });
 
-test("group cutover auto-migrates idle old-group sessions, preserves busy ones, and reaps old-group terminals before idleMs", async (t) => {
+test("group cutover auto-migrates idle old-group sessions on demand and preserves busy ones without background killing", async (t) => {
   const encodeHcLmkOpts = (join: string[]) =>
     `v1:${Buffer.from(JSON.stringify({ join })).toString("base64url")}`;
   const { bridge, telegram, hc, wait, waitReq, read, requests } = setup(t, {
@@ -1088,21 +1088,23 @@ test("group cutover auto-migrates idle old-group sessions, preserves busy ones, 
   assert.equal(hc.killed.includes("t_old_busy"), false);
   assert.match(requests[0]![1].text, /previous letmeknow group \(G_OLD\)/);
 
-  // 3. Once the busy old-group terminal finishes (reapable), reapIdle reaps it immediately even before idleMs, leaving same-group t_same intact.
+  // 3. Background reapIdle before idleMs does NOT kill an old-group terminal (user may be attached interactively).
   hc.reapable.add("t_old_busy");
   await bridge.reapIdle(Date.now());
-  assert.ok(hc.killed.includes("t_old_busy"));
-  assert.equal(hc.killed.includes("t_same"), false);
+  assert.equal(hc.killed.includes("t_old_busy"), false);
+  assert.ok(hc.terminals.has("t_old_busy"));
   assert.ok(hc.terminals.has("t_same"));
 
-  // 4. Subsequent message on topic 202 resumes conv-202 cleanly on G_OWNER without passing old_busy_fp.
+  // 4. Subsequent Telegram message on topic 202 now cleanly migrates it to G_OWNER, keeping conv-202 and omitting old_busy_fp.
   await telegram.bot.handleUpdate({
     update_id: 3,
     message: { message_id: 603, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 202, text: "now resume" },
   } as any);
   await wait("owner-calls.jsonl", 2);
+  assert.ok(hc.killed.includes("t_old_busy"));
   assert.equal(hc.spawns.length, 2);
   assert.equal(hc.spawns[1]!.spec.join, "G_OWNER");
+  assert.equal(hc.spawns[1]!.spec.session, undefined);
   assert.ok(hc.spawns[1]!.spec.argv.includes("conv-202"));
 });
 
