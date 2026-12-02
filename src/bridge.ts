@@ -20,6 +20,7 @@ import {
   type DeliverMode,
   type HcClient,
   type HcEventSubscription,
+  type HcTerminal,
   type HcWatchEvent,
 } from "./hc.ts";
 import { MEDIA_FIELDS, type ResetResult, type Telegram } from "./telegram.ts";
@@ -42,6 +43,7 @@ export type BridgeConfig = {
   idleMs?: number;
   reapIntervalMs?: number;
   readyTimeoutMs?: number;
+  sendRetryMs?: number;
   typingDelayMs?: number;
   typingIntervalMs?: number;
   typingPostSendDelayMs?: number;
@@ -53,6 +55,7 @@ type Binding = {
   conv: Conversation;
   fp: string;
   scope: Scope;
+  group?: string;
   owned: boolean;
   harness?: string;
   resumeId?: string;
@@ -85,6 +88,21 @@ const DEFAULT_TYPING_INTERVAL_MS = 4_500;
 const DEFAULT_TYPING_POST_SEND_MS = 2_000;
 const DEFAULT_TYPING_FALLBACK_POLL_MS = 1_000;
 const HTML_TAG_RE = /<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?\/?>/g;
+const UNKNOWN_MEMBER_RE = /no member of .* has a fingerprint that begins /i;
+
+function joinedGroupsFromHcArgv(argv?: string[]): string[] | undefined {
+  if (!argv || argv.length < 2) return undefined;
+  const encoded = argv[1];
+  if (typeof encoded !== "string" || !encoded.startsWith("v1:")) return undefined;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded.slice(3), "base64url").toString("utf8")) as { join?: unknown };
+    if (!Array.isArray(parsed?.join)) return undefined;
+    const groups = parsed.join.filter((g): g is string => typeof g === "string" && g.length > 0);
+    return groups.length ? groups : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 type TypingEntry = {
   conv: Conversation;
@@ -438,6 +456,7 @@ export class Bridge {
     this.startTypingTracker();
     const interval = this.config.reapIntervalMs ?? DEFAULT_REAP_INTERVAL_MS;
     if (interval > 0) {
+      void this.reapIdle().catch((err) => this.report(err));
       this.reapTimer = setInterval(() => void this.reapIdle().catch((err) => this.report(err)), interval);
       this.reapTimer.unref();
     }
@@ -587,13 +606,26 @@ export class Bridge {
   async reapIdle(now = Date.now()): Promise<void> {
     const idleMs = this.config.idleMs ?? DEFAULT_IDLE_MS;
     for (const binding of [...this.bindingOfConv.values()]) {
+      if (this.abort.signal.aborted) return;
       if (!binding.owned || !binding.hc) continue;
-      if (now - binding.lastActiveMs < idleMs) continue;
-      if (!(await this.hc.isReapable(binding.hc))) continue;
-      this.maybeDiscoverResumeId(binding);
+      const endpoint = this.endpoints[binding.scope];
+      const knownMatch = Boolean(endpoint && binding.group && binding.group === endpoint.group);
+      if (knownMatch && now - binding.lastActiveMs < idleMs) continue;
       const addr = binding.hc;
-      await this.hc.killAndRemove(addr);
-      this.record({ reaped: binding.conv, hc: addr });
+      await this.enqueue(binding.conv, async () => {
+        if (this.abort.signal.aborted) return;
+        const current = this.bindingOfConv.get(conversationKey(binding.conv));
+        if (!current || !current.owned || current.hc !== addr) return;
+        const ep = this.endpoints[current.scope];
+        const alive = await this.hc.get(addr);
+        if (!alive || alive.state !== "live") return;
+        const mismatch = Boolean(ep && this.isGroupMismatch(current, ep.group, alive));
+        if (!mismatch && now - current.lastActiveMs < idleMs) return;
+        if (!(await this.hc.isReapable(addr))) return;
+        this.maybeDiscoverResumeId(current);
+        await this.hc.killAndRemove(addr);
+        this.record({ reaped: current.conv, hc: addr });
+      });
     }
   }
 
@@ -612,18 +644,17 @@ export class Bridge {
     const endpoint = this.endpoints[item.scope];
     if (!endpoint) return;
     try {
-      const fp = await this.resolveRecipient(item.conv, item.scope, item.originFp);
+      let fp = await this.resolveRecipient(item.conv, item.scope, item.originFp);
       const attach = item.file ? ["--attach", item.file] : [];
-      const addr = item.said ? [...(item.originLmk ? ["--reply-to", item.originLmk] : []), "--to", fp] : [];
       const sendWithJoinRetry = async (args: string[]): Promise<Json> => {
-        const deadline = Date.now() + 15_000;
-        let delayMs = 200;
+        const deadline = Date.now() + (this.config.sendRetryMs ?? 15_000);
+        let delayMs = Math.min(200, Math.max(10, this.config.sendRetryMs ?? 200));
         while (true) {
           try {
             return await endpoint.call(args, item.payload);
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
-            if (!/no member of .* has a fingerprint that begins /i.test(msg) || Date.now() >= deadline) {
+            if (!UNKNOWN_MEMBER_RE.test(msg) || Date.now() >= deadline) {
               throw error;
             }
             await sleep(delayMs, undefined, { signal: this.abort.signal });
@@ -631,12 +662,44 @@ export class Bridge {
           }
         }
       };
+      const sendTo = async (targetFp: string, allowReplyTo: boolean): Promise<Json> => {
+        const addr = item.said ? [...(allowReplyTo && item.originLmk ? ["--reply-to", item.originLmk] : []), "--to", targetFp] : [];
+        try {
+          return await sendWithJoinRetry(["send", ...addr, ...attach]);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (!item.said || !allowReplyTo || !item.originLmk || UNKNOWN_MEMBER_RE.test(msg)) throw error;
+          return await sendWithJoinRetry(["send", "--to", targetFp, ...attach]);
+        }
+      };
       let result: Json;
       try {
-        result = await sendWithJoinRetry(["send", ...addr, ...attach]);
+        result = await sendTo(fp, true);
       } catch (error) {
-        if (!item.said || !item.originLmk) throw error;
-        result = await sendWithJoinRetry(["send", "--to", fp, ...attach]);
+        const msg = error instanceof Error ? error.message : String(error);
+        const current = this.bindingOfConv.get(conversationKey(item.conv));
+        if (!item.said || !UNKNOWN_MEMBER_RE.test(msg) || !current?.owned || current.fp !== fp || !current.hc) {
+          throw error;
+        }
+        const alive = await this.hc.get(current.hc);
+        if (alive?.state === "live") {
+          if (!(await this.hc.isReapable(current.hc))) {
+            throw new Error(
+              `Session ${current.hc} (${fp}) is still active outside letmeknow group ${endpoint.group}; wait for it to finish or run /new to restart it.`,
+            );
+          }
+          this.maybeDiscoverResumeId(current);
+          const addr = current.hc;
+          await this.hc.killAndRemove(addr);
+          this.record({ reaped: current.conv, hc: addr });
+        } else {
+          this.maybeDiscoverResumeId(current);
+        }
+        fp = await this.launchOrResume(current.conv, current.scope, {
+          harness: current.harness,
+          resumeId: current.resumeId,
+        });
+        result = await sendTo(fp, false);
       }
       const binding = this.bindingOfConv.get(conversationKey(item.conv)) ?? this.bindingOfFp.get(`${item.scope}:${fp}`);
       if (binding) binding.lastActiveMs = Date.now();
@@ -923,14 +986,40 @@ export class Bridge {
     }
   }
 
+  private isGroupMismatch(binding: Binding, expectedGroup: string, alive?: HcTerminal | null): boolean {
+    if (binding.group && binding.group !== expectedGroup) return true;
+    if (alive?.labels?.group && alive.labels.group !== expectedGroup) return true;
+    const joined = joinedGroupsFromHcArgv(alive?.argv);
+    if (joined && !joined.includes(expectedGroup)) return true;
+    return false;
+  }
+
   private async ensureOwnedAlive(binding: Binding): Promise<string> {
+    const endpoint = this.endpoints[binding.scope]!;
     const alive = binding.hc ? await this.hc.get(binding.hc) : null;
-    if (alive?.state === "live") return binding.fp;
+    const mismatch = this.isGroupMismatch(binding, endpoint.group, alive);
+    if (alive?.state === "live") {
+      if (!mismatch) return binding.fp;
+      const addr = binding.hc!;
+      if (!(await this.hc.isReapable(addr))) {
+        const prevGroup = binding.group ?? alive.labels?.group ?? joinedGroupsFromHcArgv(alive.argv)?.[0];
+        throw new Error(
+          `Session ${addr} is still active on previous letmeknow group${prevGroup ? ` (${prevGroup})` : ""}; wait for it to finish or run /new to restart on ${endpoint.group}.`,
+        );
+      }
+      this.maybeDiscoverResumeId(binding);
+      await this.hc.killAndRemove(addr);
+      this.record({ reaped: binding.conv, hc: addr });
+      return this.launchOrResume(binding.conv, binding.scope, {
+        harness: binding.harness,
+        resumeId: binding.resumeId,
+      });
+    }
     this.maybeDiscoverResumeId(binding);
     return this.launchOrResume(binding.conv, binding.scope, {
       harness: binding.harness,
       resumeId: binding.resumeId,
-      savedFp: binding.fp,
+      savedFp: mismatch ? undefined : binding.fp,
     });
   }
 
@@ -945,6 +1034,7 @@ export class Bridge {
   }
 
   private async resolveRecipient(conv: Conversation, scope: Scope, originFp?: string): Promise<string> {
+    const endpoint = this.endpoints[scope]!;
     if (originFp) {
       const fpKey = `${scope}:${originFp}`;
       const byFp = this.bindingOfFp.get(fpKey);
@@ -954,7 +1044,7 @@ export class Bridge {
           return this.ensureOwnedAlive(byFp);
         }
         const alive = byFp.hc ? await this.hc.get(byFp.hc) : null;
-        if (alive?.state === "live") return byFp.fp;
+        if (alive?.state === "live" && !this.isGroupMismatch(byFp, endpoint.group, alive)) return byFp.fp;
         return this.resolveConversationRecipient(conv, scope);
       }
       const historicalOwnedConv = this.ownedConvByFp.get(fpKey);
@@ -966,7 +1056,7 @@ export class Bridge {
         if (current) {
           if (!current.owned) return current.fp;
           const alive = current.hc ? await this.hc.get(current.hc) : null;
-          if (alive?.state === "live") return current.fp;
+          if (alive?.state === "live" && !this.isGroupMismatch(current, endpoint.group, alive)) return current.fp;
         }
         return this.resolveConversationRecipient(conv, scope);
       }
@@ -1040,7 +1130,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         addr = await this.hc.spawn({
           name: hcName,
           cwd: this.config.cwd,
-          labels: { owner: "tg-bot3", bot: this.config.botLabel, conv: key, scope, harness },
+          labels: { owner: "tg-bot3", bot: this.config.botLabel, conv: key, scope, harness, group: endpoint.group },
           join: endpoint.group,
           readyFile,
           session: savedFp,
@@ -1116,6 +1206,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       bind: conv,
       fp: launched.fp,
       scope,
+      group: endpoint.group,
       owned: true,
       harness,
       ...(launched.resumeId ? { resumeId: launched.resumeId } : {}),
@@ -1137,7 +1228,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     while (name.length < fp.length && [...others].some((other) => other.startsWith(name))) name = fp.slice(0, name.length + 1);
     const created = await this.telegram.send(conversation(this.config.owner.chat), { method: "createForumTopic", name }) as Json;
     const conv = conversation(this.config.owner.chat, created.message_thread_id);
-    this.record({ bind: conv, fp, scope: "owner", owned: false });
+    this.record({ bind: conv, fp, scope: "owner", group: endpoint.group, owned: false });
     return created.message_thread_id;
   }
 
@@ -1378,6 +1469,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         conv,
         fp: entry.fp,
         scope,
+        group: typeof entry.group === "string" ? entry.group : undefined,
         owned,
         harness,
         resumeId,

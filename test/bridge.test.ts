@@ -157,6 +157,7 @@ type SetupOptions = {
   typingDelayMs?: number;
   typingIntervalMs?: number;
   typingPostSendDelayMs?: number;
+  sendRetryMs?: number;
   initialTerminals?: HcTerminal[];
   hc?: HcClient;
 };
@@ -221,6 +222,7 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
       idleMs: 1_000,
       reapIntervalMs: 0,
       readyTimeoutMs: 5_000,
+      sendRetryMs: opts.sendRetryMs,
       typingDelayMs: opts.typingDelayMs ?? 0,
       typingIntervalMs: opts.typingIntervalMs ?? 0,
       typingPostSendDelayMs: opts.typingPostSendDelayMs,
@@ -1041,4 +1043,91 @@ test("deliverPending retries transiently when bridge session has not yet caught 
   assert.equal(requests.filter(([m]) => m === "sendMessage").length, 0);
   const remaining = JSON.parse(readFileSync(path.join(dir, "owner-fail-unknown.json"), "utf8"));
   assert.equal(remaining.spawn1, 0);
+});
+
+test("group cutover auto-migrates idle old-group sessions, preserves busy ones, and reaps old-group terminals before idleMs", async (t) => {
+  const encodeHcLmkOpts = (join: string[]) =>
+    `v1:${Buffer.from(JSON.stringify({ join })).toString("base64url")}`;
+  const { bridge, telegram, hc, wait, waitReq, read, requests } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 201 }, fp: "old_idle_fp", scope: "owner", group: "G_OLD", owned: true, harness: "agy", resumeId: "conv-201", hc: "t_old_idle" },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 202 }, fp: "old_busy_fp", scope: "owner", owned: true, harness: "agy", resumeId: "conv-202", hc: "t_old_busy" },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 203 }, fp: "same_grp_fp", scope: "owner", group: "G_OWNER", owned: true, harness: "agy", resumeId: "conv-203", hc: "t_same" },
+    ],
+    initialTerminals: [
+      { address: "t_old_idle", state: "live", status: { state: "done" }, labels: { owner: "tg-bot3", bot: "test", group: "G_OLD" } },
+      { address: "t_old_busy", state: "live", status: { state: "working" }, labels: { owner: "tg-bot3", bot: "test" }, argv: ["/bin/hc-lmk-exec", encodeHcLmkOpts(["G_OLD"])] },
+      { address: "t_same", state: "live", status: { state: "done" }, labels: { owner: "tg-bot3", bot: "test", group: "G_OWNER" } },
+    ],
+  });
+  hc.reapable.add("t_old_idle");
+  hc.reapable.add("t_same");
+
+  // 1. Incoming message on idle old-group topic kills old terminal, omits old savedFp, keeps resumeId, joins G_OWNER, and records group.
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: { message_id: 601, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 201, text: "hello after cutover" },
+  } as any);
+  const calls1 = await wait("owner-calls.jsonl", 1);
+  assert.deepEqual(hc.killed, ["t_old_idle"]);
+  assert.equal(hc.spawns.length, 1);
+  assert.equal(hc.spawns[0]!.spec.join, "G_OWNER");
+  assert.equal(hc.spawns[0]!.spec.session, undefined);
+  assert.equal(hc.spawns[0]!.spec.labels.group, "G_OWNER");
+  assert.ok(hc.spawns[0]!.spec.argv.includes("conv-201"));
+  assert.ok(calls1[0]!.args.includes("spawn1"));
+  const binds = read("lmk-state.jsonl").filter((e) => e.bind?.message_thread_id === 201);
+  assert.equal(binds.at(-1)?.group, "G_OWNER");
+
+  // 2. Incoming message on busy old-group topic (detected via legacy hc-lmk-exec argv) does NOT kill it and reports a clear error.
+  await telegram.bot.handleUpdate({
+    update_id: 2,
+    message: { message_id: 602, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 202, text: "status?" },
+  } as any);
+  await waitReq(1);
+  assert.equal(hc.killed.includes("t_old_busy"), false);
+  assert.match(requests[0]![1].text, /previous letmeknow group \(G_OLD\)/);
+
+  // 3. Once the busy old-group terminal finishes (reapable), reapIdle reaps it immediately even before idleMs, leaving same-group t_same intact.
+  hc.reapable.add("t_old_busy");
+  await bridge.reapIdle(Date.now());
+  assert.ok(hc.killed.includes("t_old_busy"));
+  assert.equal(hc.killed.includes("t_same"), false);
+  assert.ok(hc.terminals.has("t_same"));
+
+  // 4. Subsequent message on topic 202 resumes conv-202 cleanly on G_OWNER without passing old_busy_fp.
+  await telegram.bot.handleUpdate({
+    update_id: 3,
+    message: { message_id: 603, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 202, text: "now resume" },
+  } as any);
+  await wait("owner-calls.jsonl", 2);
+  assert.equal(hc.spawns.length, 2);
+  assert.equal(hc.spawns[1]!.spec.join, "G_OWNER");
+  assert.ok(hc.spawns[1]!.spec.argv.includes("conv-202"));
+});
+
+test("deliverPending self-heals opaque legacy live terminal when send fails with unknown member", async (t) => {
+  const { telegram, hc, dir, wait, requests } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 210 }, fp: "opaque_old_fp", scope: "owner", owned: true, harness: "agy", resumeId: "conv-210", hc: "t_opaque" },
+    ],
+    initialTerminals: [
+      { address: "t_opaque", state: "live", status: { state: "done" }, labels: { owner: "tg-bot3", bot: "test" } },
+    ],
+    sendRetryMs: 30,
+  });
+  hc.reapable.add("t_opaque");
+  writeFileSync(path.join(dir, "owner-fail-unknown.json"), JSON.stringify({ opaque_old_fp: 99 }));
+
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: { message_id: 610, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 210, text: "recover me" },
+  } as any);
+  const calls = await wait("owner-calls.jsonl", 1);
+  assert.deepEqual(hc.killed, ["t_opaque"]);
+  assert.equal(hc.spawns.length, 1);
+  assert.equal(hc.spawns[0]!.spec.session, undefined);
+  assert.ok(hc.spawns[0]!.spec.argv.includes("conv-210"));
+  assert.ok(calls[0]!.args.includes("spawn1"));
+  assert.equal(requests.filter(([m]) => m === "sendMessage").length, 0);
 });

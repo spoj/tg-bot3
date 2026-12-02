@@ -14,6 +14,7 @@ export type HcTerminal = {
   parent?: string | null;
   status?: HcStatus | null;
   labels?: Record<string, string>;
+  argv?: string[];
   pid?: number;
   created_ms?: number;
 };
@@ -86,6 +87,7 @@ function normalizeTerminal(raw: any): HcTerminal {
     parent: raw?.parent ?? null,
     status: normalizeStatus(raw?.status),
     labels: raw?.labels && typeof raw.labels === "object" ? raw.labels : undefined,
+    argv: Array.isArray(raw?.argv) ? raw.argv.map(String) : undefined,
     pid: typeof raw?.pid === "number" ? raw.pid : undefined,
     created_ms: typeof raw?.created_ms === "number" ? raw.created_ms : undefined,
   };
