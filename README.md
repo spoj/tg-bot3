@@ -6,7 +6,7 @@ Every Telegram conversation `(chat_id, message_thread_id)` maps 1:1 to a `letmek
 
 ## Setup
 
-Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.27+, and whichever agent harness(es) you use (`agy`, `pi`, `codex`, `claude`).
+Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.28+, and whichever agent harness(es) you use (`agy`, `pi`, `codex`, `claude`).
 
 `config.json` (in the state directory, mode `0600`):
 
@@ -15,7 +15,7 @@ Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.27+, and whichever a
   "token": "<BOT_TOKEN>",
   "cwd": "~",
   "lmk": {
-    "letmeknow": "npx -y @letmeknow/cli@0.27",
+    "letmeknow": "npx -y @letmeknow/cli@0.28",
     "owner": {
       "session": "<owner bridge fp>",
       "group": "<owner group id>",
