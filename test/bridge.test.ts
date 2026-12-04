@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { GrammyError, InputFile } from "grammy";
-import { Bridge, splitHtml } from "../src/bridge.ts";
+import { Bridge, formatWhereLabel, splitHtml } from "../src/bridge.ts";
 import type { HarnessConfigMap } from "../src/harnesses.ts";
 import type {
   DeliverMode,
@@ -33,10 +33,12 @@ class FakeHc implements HcClient {
   terminals = new Map<string, HcTerminal>();
   reapable = new Set<string>();
   killed: string[] = [];
+  labelCalls: Array<{ address: string; labels: Record<string, string> }> = [];
+  compactListLive = false;
   nextFp?: (spec: SpawnSpec, n: number) => string;
   nextReceipt?: (spec: SpawnSpec, n: number) => object;
   onSpawn?: (spec: SpawnSpec, n: number, addr: string) => void;
-  watchers = new Set<{ labels: Record<string, string>; onEvent: (ev: HcWatchEvent) => void; closed: boolean }>();
+  watchers = new Set<{ labels?: Record<string, string>; onEvent: (ev: HcWatchEvent) => void; closed: boolean }>();
   watchClosedCount = 0;
 
   private matches(term: HcTerminal, labels?: Record<string, string>): boolean {
@@ -45,6 +47,21 @@ class FakeHc implements HcClient {
       if (term.labels?.[k] !== v) return false;
     }
     return true;
+  }
+
+  addTerminal(term: HcTerminal): void {
+    const copy: HcTerminal = {
+      ...term,
+      status: term.status ? { ...term.status } : null,
+      labels: term.labels ? { ...term.labels } : undefined,
+      where: term.where ?? term.labels?.where,
+    };
+    this.terminals.set(copy.address, copy);
+    for (const w of this.watchers) {
+      if (!w.closed && this.matches(copy, w.labels)) {
+        w.onEvent({ type: "created", terminal: { ...copy, labels: copy.labels ? { ...copy.labels } : undefined } });
+      }
+    }
   }
 
   setStatus(address: string, state: string | null): void {
@@ -56,6 +73,30 @@ class FakeHc implements HcClient {
         w.onEvent({ type: "status", address, status: term.status ? { ...term.status } : null });
       }
     }
+  }
+
+  setLabels(address: string, labels: Record<string, string>): void {
+    const term = this.terminals.get(address);
+    if (!term) return;
+    term.labels = { ...labels };
+    term.where = labels.where;
+    for (const w of this.watchers) {
+      if (!w.closed && this.matches(term, w.labels)) {
+        w.onEvent({ type: "labels", address, labels: { ...labels } });
+      }
+    }
+  }
+
+  async label(address: string, labels: Record<string, string>): Promise<void> {
+    this.labelCalls.push({ address, labels: { ...labels } });
+    const term = this.terminals.get(address);
+    if (!term) return;
+    const next = { ...(term.labels ?? {}) };
+    for (const [k, v] of Object.entries(labels)) {
+      if (v === "") delete next[k];
+      else next[k] = v;
+    }
+    this.setLabels(address, next);
   }
 
   emitEvent(event: HcWatchEvent): void {
@@ -72,11 +113,18 @@ class FakeHc implements HcClient {
     const promptContent = promptFile && existsSync(promptFile) ? readFileSync(promptFile, "utf8") : undefined;
     const promptMode = promptFile && existsSync(promptFile) ? statSync(promptFile).mode & 0o777 : undefined;
     this.spawns.push({ addr, spec, fp, promptContent, promptMode });
-    const term: HcTerminal = { address: addr, state: "live", status: { state: "idle" }, labels: spec.labels };
+    const term: HcTerminal = {
+      address: addr,
+      state: "live",
+      name: spec.name ?? null,
+      where: spec.labels.where,
+      status: { state: "idle" },
+      labels: { ...spec.labels },
+    };
     this.terminals.set(addr, term);
     for (const w of this.watchers) {
       if (!w.closed && this.matches(term, w.labels)) {
-        w.onEvent({ type: "status", address: addr, status: { state: "idle" } });
+        w.onEvent({ type: "created", terminal: { ...term, labels: { ...term.labels! } } });
       }
     }
     this.onSpawn?.(spec, n, addr);
@@ -96,11 +144,24 @@ class FakeHc implements HcClient {
   async listLive(labels?: Record<string, string>): Promise<HcTerminal[]> {
     return [...this.terminals.values()]
       .filter((t) => t.state === "live" && this.matches(t, labels))
-      .map((t) => ({ ...t, status: t.status ? { ...t.status } : null }));
+      .map((t) => this.compactListLive
+        ? {
+            address: t.address,
+            state: t.state,
+            name: t.name ?? null,
+            where: t.where ?? t.labels?.where,
+            status: t.status ? { ...t.status } : null,
+          }
+        : {
+            ...t,
+            where: t.where ?? t.labels?.where,
+            labels: t.labels ? { ...t.labels } : undefined,
+            status: t.status ? { ...t.status } : null,
+          });
   }
 
   watchEvents(
-    labels: Record<string, string>,
+    labels: Record<string, string> | undefined,
     onEvent: (event: HcWatchEvent) => void,
     options?: HcWatchOptions,
   ): HcEventSubscription {
@@ -108,7 +169,12 @@ class FakeHc implements HcClient {
     this.watchers.add(entry);
     const snapshot = [...this.terminals.values()]
       .filter((t) => this.matches(t, labels))
-      .map((t) => ({ ...t, status: t.status ? { ...t.status } : null }));
+      .map((t) => ({
+        ...t,
+        where: t.where ?? t.labels?.where,
+        labels: t.labels ? { ...t.labels } : undefined,
+        status: t.status ? { ...t.status } : null,
+      }));
     queueMicrotask(() => {
       if (!entry.closed && !options?.signal?.aborted) {
         onEvent({ type: "snapshot", terminals: snapshot });
@@ -1132,4 +1198,212 @@ test("deliverPending self-heals opaque legacy live terminal when send fails with
   assert.ok(hc.spawns[0]!.spec.argv.includes("conv-210"));
   assert.ok(calls[0]!.args.includes("spawn1"));
   assert.equal(requests.filter(([m]) => m === "sendMessage").length, 0);
+});
+
+test("managed topic names mirror to hc where on create, editForumTopic, forum_topic_edited, and respawn without stale reply clobbering", async (t) => {
+  const { telegram, bridge, hc, lmkEvent, wait, read } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 500 }, fp: "legacy_fp", scope: "owner", group: "G_OWNER", owned: true, harness: "agy", hc: "t_legacy" },
+    ],
+    initialTerminals: [
+      { address: "t_legacy", state: "live", status: { state: "done" }, labels: { owner: "tg-bot3", bot: "test", where: "tg-manual-name" } },
+    ],
+  });
+
+  // 1. Standalone forum_topic_created records name without spawning; first message spawns with where=tg:<name> (no redundant hc label call).
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 700, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 501,
+      forum_topic_created: { name: "Media", icon_color: 1, is_name_implicit: true },
+    },
+  } as any);
+  assert.equal(hc.spawns.length, 0);
+
+  await telegram.bot.handleUpdate({
+    update_id: 2,
+    message: {
+      message_id: 701, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 501,
+      reply_to_message: { message_id: 700, forum_topic_created: { name: "Media", icon_color: 1, is_name_implicit: true } },
+      text: "hello",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 1);
+  assert.equal(hc.spawns.length, 1);
+  assert.equal(hc.spawns[0]!.spec.labels.where, "tg:Media");
+  assert.equal(hc.labelCalls.length, 0);
+
+  // 2. Agent editForumTopic updates persisted topicName and labels owned hc terminal.
+  lmkEvent("owner", "ren1", "spawn1", { content: 'tg: {"method":"editForumTopic","name":"hc labels"}' });
+  await wait("owner-calls.jsonl", 2);
+  assert.equal(hc.terminals.get("t1")?.labels?.where, "tg:hc labels");
+
+  // 3. Subsequent message with stale reply_to_message.forum_topic_created ("Media") does NOT overwrite "hc labels".
+  await telegram.bot.handleUpdate({
+    update_id: 3,
+    message: {
+      message_id: 702, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 501,
+      reply_to_message: { message_id: 700, forum_topic_created: { name: "Media", icon_color: 1, is_name_implicit: true } },
+      text: "follow-up",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 3);
+  assert.equal(hc.terminals.get("t1")?.labels?.where, "tg:hc labels");
+
+  // 4. User forum_topic_edited updates persisted topicName and relabels hc terminal.
+  await telegram.bot.handleUpdate({
+    update_id: 4,
+    message: {
+      message_id: 703, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 501,
+      forum_topic_edited: { name: "hc labels v2" },
+    },
+  } as any);
+  assert.equal(hc.terminals.get("t1")?.labels?.where, "tg:hc labels v2");
+
+  // 5. After /new reset, respawned terminal immediately receives where=tg:hc labels v2 at spawn.
+  await bridge.resetConversation({ chat_id: OWNER_CHAT, message_thread_id: 501 });
+  await telegram.bot.handleUpdate({
+    update_id: 5,
+    message: {
+      message_id: 704, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 501,
+      reply_to_message: { message_id: 700, forum_topic_created: { name: "Media", icon_color: 1, is_name_implicit: true } },
+      text: "fresh turn",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 4);
+  assert.equal(hc.spawns.length, 2);
+  assert.equal(hc.spawns[1]!.spec.labels.where, "tg:hc labels v2");
+
+  // 6. Legacy pre-existing binding with no recorded topicName is NOT overwritten by stale reply_to_message.forum_topic_created.
+  await telegram.bot.handleUpdate({
+    update_id: 6,
+    message: {
+      message_id: 705, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 500,
+      reply_to_message: { message_id: 699, forum_topic_created: { name: "Old stub", icon_color: 1, is_name_implicit: true } },
+      text: "keep my where",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 5);
+  assert.equal(hc.terminals.get("t_legacy")?.labels?.where, "tg-manual-name");
+
+  // 7. Non-topic chat does not set where, and formatWhereLabel avoids double tg: prefix.
+  await telegram.bot.handleUpdate({
+    update_id: 7,
+    message: { message_id: 706, date: 0, chat: chat(DAISY_CHAT), from: user(DAISY_CHAT), text: "hi" },
+  } as any);
+  await wait("local-calls.jsonl", 1);
+  assert.equal(hc.spawns[2]!.spec.labels.where, undefined);
+  assert.equal(formatWhereLabel("tg:already"), "tg:already");
+  assert.equal(formatWhereLabel("plain topic"), "tg:plain topic");
+  assert.ok(read("lmk-state.jsonl").some((e) => e.topicName?.message_thread_id === 501 && e.name === "hc labels v2"));
+});
+
+test("createOwnerTopic names independent topics from local hc where/name, remote letmeknow intro, or unique hex prefix", async (t) => {
+  let nextThread = 801;
+  const { dir, hc, lmkEvent, waitReq, requests, telegram } = setup(t, {
+    apiHook: (method) => {
+      if (method === "createForumTopic") return { ok: true, result: { message_thread_id: nextThread++ } };
+      return undefined;
+    },
+    initialTerminals: [
+      { address: "t_where", state: "live", name: "worker-1", status: { state: "idle" }, labels: { lmk: "fp_where_1", where: "tg:rollforward-execpolicy", name: "fallback-name" } },
+      { address: "t_lblname", state: "live", name: "worker-2", status: { state: "idle" }, labels: { lmk: "fp_lblname_2", name: "custom-hcm-name" } },
+      { address: "t_tname", state: "live", name: "worker-3", status: { state: "idle" }, labels: { lmk: "fp_tname_3" } },
+    ],
+  });
+  hc.compactListLive = true; // Simulate real `hc ls --json` omitting `.labels`
+  writeFileSync(path.join(dir, "owner-members.json"), JSON.stringify([
+    { fp: "fp_where_1", intro: "ignored because local hc wins" },
+    { fp: "fp_lblname_2" },
+    { fp: "fp_tname_3" },
+    { fp: "fp_remote_4", intro: "rf ap pilot\nsecond line ignored" },
+    { fp: "beef1111" },
+    { fp: "beef2222" },
+  ]));
+
+  lmkEvent("owner", "m1", "fp_where_1", { content: "hi 1" });
+  lmkEvent("owner", "m2", "fp_lblname_2", { content: "hi 2" });
+  lmkEvent("owner", "m3", "fp_tname_3", { content: "hi 3" });
+  lmkEvent("owner", "m4", "fp_remote_4", { content: "hi 4" });
+  lmkEvent("owner", "m5", "beef1111", { content: "hi 5" });
+  await waitReq(10);
+
+  const createdNames = requests.filter(([m]) => m === "createForumTopic").map(([, p]) => p.name);
+  assert.deepEqual(createdNames, [
+    "rollforward-execpolicy",
+    "custom-hcm-name",
+    "worker-3",
+    "rf ap pilot",
+    "beef1",
+  ]);
+
+  // Renaming an unmanaged topic in Telegram must NOT overwrite the unmanaged terminal's hc where label.
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 800, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 801,
+      forum_topic_edited: { name: "Renamed in TG" },
+    },
+  } as any);
+  assert.equal(hc.terminals.get("t_where")?.labels?.where, "tg:rollforward-execpolicy");
+  assert.equal(hc.labelCalls.length, 0);
+});
+
+test("unmanaged local hc-lmk terminals matched by labels.lmk emit live typing, track dynamic label changes, survive resync, and are never reaped", async (t) => {
+  const { bridge, hc, lmkEvent, waitReq, requests } = setup(t, {
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 91 }, fp: "indep_fp_91", scope: "owner", owned: false },
+    ],
+    initialTerminals: [
+      { address: "t_indep", state: "live", status: { state: "working" }, labels: { where: "indep-work" } },
+    ],
+    typingIntervalMs: 40,
+    typingPostSendDelayMs: 90,
+  });
+  hc.compactListLive = true;
+  hc.reapable.add("t_indep");
+
+  // 1. Before lmk=<fp> is set on t_indep, no typing is emitted.
+  await sleep(80);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, 0);
+
+  // 2. Dynamic labels event stamping lmk=indep_fp_91 immediately starts typing.
+  hc.setLabels("t_indep", { where: "indep-work", lmk: "indep_fp_91" });
+  await waitReq(2);
+  const startedTyping = requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 91);
+  assert.ok(startedTyping.length >= 2);
+
+  // 3. Outbound final reply pushes next typing tick out; transitioning to done prevents phantom typing flash.
+  lmkEvent("owner", "rep1", "indep_fp_91", { content: "done!" });
+  await waitReq(requests.length + 1);
+  assert.equal(requests.at(-1)![0], "sendMessage");
+  await sleep(25);
+  hc.setStatus("t_indep", "done");
+  const afterSendCount = requests.filter(([m]) => m === "sendChatAction").length;
+  await sleep(130);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, afterSendCount);
+
+  // 4. Missed event + compact listLive resync picks up working status for unmanaged lmk terminal.
+  hc.terminals.get("t_indep")!.status = { state: "working" };
+  hc.emitEvent({ type: "missed" });
+  await waitReq(requests.length + 2);
+  assert.ok(requests.filter(([m, p]) => m === "sendChatAction" && p.message_thread_id === 91).length >= afterSendCount + 2);
+
+  // 5. Clearing lmk= label via labels event immediately stops typing.
+  hc.setLabels("t_indep", { where: "indep-work" });
+  await sleep(20);
+  const afterClearCount = requests.filter(([m]) => m === "sendChatAction").length;
+  await sleep(100);
+  assert.equal(requests.filter(([m]) => m === "sendChatAction").length, afterClearCount);
+
+  // 6. Unmanaged terminal is never reaped by idle reaper.
+  await bridge.reapIdle(Date.now() + 10_000);
+  assert.deepEqual(hc.killed, []);
 });

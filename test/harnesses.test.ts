@@ -436,3 +436,83 @@ if (args[0] === "events") {
   assert.deepEqual(calls[1], ["events", "--json", "--label", "owner=tg-bot3", "--label", "bot=tg-bot"]);
   assert.deepEqual(calls[2], ["events", "--json", "--label", "owner=tg-bot3", "--label", "bot=tg-bot"]);
 });
+
+test("Hc.label updates labels (ignoring finished/not_found) and Hc.watchEvents parses unfiltered created and labels events", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tg-bot3-hc-labels-"));
+  const callsPath = path.join(dir, "hc-calls.jsonl");
+  const fakeHc = path.join(dir, "fake-hc");
+  writeFileSync(
+    fakeHc,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n");
+
+if (args[0] === "label") {
+  if (args[2] === "t_gone") {
+    process.stderr.write(JSON.stringify({ error: { kind: "not_found", message: "missing" } }) + "\\n");
+    process.exit(3);
+  }
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+if (args[0] === "events") {
+  console.log(JSON.stringify({ channel: null, seq: 5, terminals: [] }));
+  console.log(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "event",
+    params: {
+      seq: 6,
+      terminal: "t9",
+      type: "created",
+      data: { address: "t9", state: "live", name: "worker", labels: { where: "rf ap" }, status: { state: "idle" } },
+    },
+  }));
+  console.log(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "event",
+    params: {
+      seq: 7,
+      terminal: "t9",
+      type: "labels",
+      data: { labels: { where: "rf ap", lmk: "fp999" } },
+    },
+  }));
+  setInterval(() => {}, 10_000);
+}
+`,
+  );
+  chmodSync(fakeHc, 0o755);
+
+  const hc = new Hc(fakeHc, "hc-lmk");
+  await hc.label("t9", { where: "tg:hc labels" });
+  await hc.label("t_gone", { where: "tg:gone" }); // exit 3 ignored
+
+  const events: HcWatchEvent[] = [];
+  const sub = hc.watchEvents({}, (ev) => events.push(ev));
+  t.after(async () => {
+    await sub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (let i = 0; i < 100; i++) {
+    if (events.some((e) => e.type === "labels")) break;
+    await sleep(15);
+  }
+  await sub.close();
+
+  assert.equal(events[0]?.type, "snapshot");
+  assert.equal(events[1]?.type, "created");
+  if (events[1]?.type === "created") {
+    assert.equal(events[1].terminal.address, "t9");
+    assert.equal(events[1].terminal.where, "rf ap");
+    assert.equal(events[1].terminal.name, "worker");
+  }
+  assert.deepEqual(events[2], { type: "labels", address: "t9", labels: { where: "rf ap", lmk: "fp999" } });
+
+  const calls = readFileSync(callsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+  assert.deepEqual(calls[0], ["label", "--json", "t9", "where=tg:hc labels"]);
+  assert.deepEqual(calls[1], ["label", "--json", "t_gone", "where=tg:gone"]);
+  assert.deepEqual(calls[2], ["events", "--json"]);
+});

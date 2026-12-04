@@ -112,6 +112,27 @@ type TypingEntry = {
   stopped: boolean;
 };
 
+function normalizeTopicName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 128) : undefined;
+}
+
+export function formatWhereLabel(topicName: string): string {
+  const cleaned = normalizeTopicName(topicName);
+  if (!cleaned) return "";
+  const clipped = cleaned.slice(0, 64).trim();
+  return /^tg:/i.test(clipped) ? clipped : `tg:${clipped}`;
+}
+
+function topicNameFromHint(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const firstLine = raw.split(/\r?\n/, 1)[0] ?? "";
+  const stripped = firstLine.replace(/^tg:\s*/i, "").replace(/\s+/g, " ").trim();
+  if (!stripped) return undefined;
+  return stripped.length > 64 ? `${stripped.slice(0, 63).trimEnd()}…` : stripped;
+}
+
 function clearsTelegramTyping(method: string): boolean {
   return (method.startsWith("send") && method !== "sendChatAction")
     || method === "copyMessage"
@@ -403,6 +424,7 @@ export class Bridge {
   private readonly bindingOfConv = new Map<string, Binding>();
   private readonly bindingOfFp = new Map<string, Binding>();
   private readonly ownedConvByFp = new Map<string, Conversation>();
+  private readonly topicNameOfConv = new Map<string, string>();
   private readonly pendingHarness = new Map<string, string>();
   private readonly msgByTg = new Map<string, MsgEntry>();
   private readonly tgByLmk = new Map<string, { chat: number; tg: number }>();
@@ -410,7 +432,7 @@ export class Bridge {
   private readonly pending = new Map<number, PendingItem>();
   private readonly queues = new Map<string, Promise<void>>();
   private started = false;
-  private readonly workingTerminals = new Set<string>();
+  private readonly liveTerminals = new Map<string, HcTerminal>();
   private readonly typingActive = new Map<string, TypingEntry>();
   private readonly typingNextAt = new Map<string, number>();
   private hcEventsSub?: HcEventSubscription;
@@ -470,7 +492,7 @@ export class Bridge {
     if (this.reapTimer) clearInterval(this.reapTimer);
     this.stopFallbackTypingPoll();
     for (const key of [...this.typingActive.keys()]) this.stopTyping(key);
-    this.workingTerminals.clear();
+    this.liveTerminals.clear();
     this.typingNextAt.clear();
     const eventsSub = this.hcEventsSub;
     this.hcEventsSub = undefined;
@@ -524,6 +546,16 @@ export class Bridge {
 
     const key = conversationKey(conv);
     const existing = this.bindingOfConv.get(key);
+    if (written && conv.message_thread_id !== undefined) {
+      const editedTopic = typeof body.forum_topic_edited?.name === "string" ? body.forum_topic_edited.name : undefined;
+      const createdTopic = typeof body.forum_topic_created?.name === "string" ? body.forum_topic_created.name : undefined;
+      const replyCreatedTopic = !existing && !this.topicNameOfConv.has(key)
+        && typeof body.reply_to_message?.forum_topic_created?.name === "string"
+        ? body.reply_to_message.forum_topic_created.name
+        : undefined;
+      const topicTitle = editedTopic ?? createdTopic ?? replyCreatedTopic;
+      if (topicTitle) this.noteTopicName(conv, topicTitle);
+    }
     if (!existing && !origin?.fp && !wakes(record)) return;
 
     const attachFailure = record.attachments?.find((item: { failure?: string }) => item.failure)?.failure;
@@ -700,10 +732,10 @@ export class Bridge {
         this.record({ chat: item.conv.chat_id, tg: item.tgMessageId, lmk: result.id, scope: item.scope });
       }
       this.record({ delivered: item.seq });
-      if (item.said && binding?.owned) {
+      if (item.said && binding) {
         const key = conversationKey(binding.conv);
         if (!this.typingActive.has(key)) this.typingNextAt.delete(key);
-        if (binding.hc && !this.hcEventsSub && this.typingIntervalMs() > 0) {
+        if (!this.hcEventsSub && this.typingIntervalMs() > 0 && (binding.hc || !binding.owned)) {
           void this.resyncWorkingTerminals();
         }
       }
@@ -725,11 +757,10 @@ export class Bridge {
 
   private startTypingTracker(): void {
     if (this.typingIntervalMs() <= 0 || this.abort.signal.aborted) return;
-    const labels = { owner: "tg-bot3", bot: this.config.botLabel };
     if (this.hc.watchEvents) {
       try {
         this.hcEventsSub = this.hc.watchEvents(
-          labels,
+          {},
           (event) => this.handleHcEvent(event),
           { signal: this.abort.signal, onError: (err) => this.report(err) },
         );
@@ -765,25 +796,75 @@ export class Bridge {
       case "snapshot":
         this.hcEventEpoch += 1;
         this.stopFallbackTypingPoll();
-        this.workingTerminals.clear();
+        this.liveTerminals.clear();
         for (const term of event.terminals) {
-          if (term.state === "live" && extractStatusState(term.status) === "working") {
-            this.workingTerminals.add(term.address);
+          if (term.state === "live") {
+            this.liveTerminals.set(term.address, {
+              ...term,
+              labels: term.labels ? { ...term.labels } : undefined,
+            });
           }
         }
         this.syncAllTyping();
+        this.syncAllKnownWhereLabels();
         return;
-      case "status":
+      case "created":
         this.hcEventEpoch += 1;
-        if (extractStatusState(event.status) === "working") this.workingTerminals.add(event.address);
-        else this.workingTerminals.delete(event.address);
-        this.syncTypingForHc(event.address);
+        if (event.terminal.state === "live") {
+          this.liveTerminals.set(event.terminal.address, {
+            ...event.terminal,
+            labels: event.terminal.labels ? { ...event.terminal.labels } : undefined,
+          });
+          this.syncTypingForTerminal(event.terminal.address, event.terminal.labels?.lmk);
+        } else {
+          const prev = this.liveTerminals.get(event.terminal.address);
+          this.liveTerminals.delete(event.terminal.address);
+          this.syncTypingForTerminal(event.terminal.address, prev?.labels?.lmk);
+        }
         return;
-      case "ended":
+      case "status": {
         this.hcEventEpoch += 1;
-        this.workingTerminals.delete(event.address);
-        this.syncTypingForHc(event.address);
+        const existing = this.liveTerminals.get(event.address);
+        if (existing) {
+          existing.status = event.status;
+          this.syncTypingForTerminal(event.address, existing.labels?.lmk);
+        } else {
+          this.liveTerminals.set(event.address, {
+            address: event.address,
+            state: "live",
+            status: event.status,
+          });
+          this.syncTypingForTerminal(event.address);
+        }
         return;
+      }
+      case "labels": {
+        this.hcEventEpoch += 1;
+        const existing = this.liveTerminals.get(event.address);
+        const prevLmk = existing?.labels?.lmk;
+        const nextLabels = { ...event.labels };
+        if (existing) {
+          existing.labels = nextLabels;
+          existing.where = nextLabels.where;
+        } else {
+          this.liveTerminals.set(event.address, {
+            address: event.address,
+            state: "live",
+            status: null,
+            labels: nextLabels,
+            where: nextLabels.where,
+          });
+        }
+        this.syncTypingForTerminal(event.address, prevLmk, nextLabels.lmk);
+        return;
+      }
+      case "ended": {
+        this.hcEventEpoch += 1;
+        const prev = this.liveTerminals.get(event.address);
+        this.liveTerminals.delete(event.address);
+        this.syncTypingForTerminal(event.address, prev?.labels?.lmk);
+        return;
+      }
       case "missed":
         void this.resyncWorkingTerminals();
         return;
@@ -805,15 +886,43 @@ export class Bridge {
       do {
         this.resyncQueued = false;
         const epoch = this.hcEventEpoch;
-        const labels = { owner: "tg-bot3", bot: this.config.botLabel };
         try {
-          const nextWorking = new Set<string>();
+          const nextTerminals = new Map<string, HcTerminal>();
           if (this.hc.listLive) {
-            const live = await this.hc.listLive(labels, this.abort.signal);
+            const live = await this.hc.listLive(undefined, this.abort.signal);
             for (const term of live) {
-              if (term.state === "live" && extractStatusState(term.status) === "working") {
-                nextWorking.add(term.address);
+              if (term.state !== "live") continue;
+              const prev = this.liveTerminals.get(term.address);
+              let labels = term.labels ? { ...term.labels } : undefined;
+              if (!labels && prev?.labels) {
+                const { lmk: _dropStaleLmk, ...rest } = prev.labels;
+                if (Object.keys(rest).length) labels = rest;
               }
+              nextTerminals.set(term.address, {
+                ...term,
+                labels,
+              });
+            }
+            const unownedFps = new Set<string>();
+            for (const binding of this.bindingOfConv.values()) {
+              if (!binding.owned) unownedFps.add(binding.fp);
+            }
+            if (unownedFps.size > 0) {
+              await Promise.all([...unownedFps].map(async (fp) => {
+                const matches = await this.hc.listLive!({ lmk: fp }, this.abort.signal);
+                for (const match of matches) {
+                  if (match.state !== "live") continue;
+                  const entry = nextTerminals.get(match.address);
+                  if (entry) {
+                    entry.labels = { ...(entry.labels ?? {}), ...(match.labels ?? {}), lmk: fp };
+                  } else {
+                    nextTerminals.set(match.address, {
+                      ...match,
+                      labels: { ...(match.labels ?? {}), lmk: fp },
+                    });
+                  }
+                }
+              }));
             }
           } else {
             const addrs = new Set<string>();
@@ -822,18 +931,18 @@ export class Bridge {
             }
             await Promise.all([...addrs].map(async (addr) => {
               const term = await this.hc.get(addr);
-              if (term?.state === "live" && extractStatusState(term.status) === "working") {
-                nextWorking.add(addr);
+              if (term?.state === "live") {
+                nextTerminals.set(addr, term);
               }
             }));
           }
           if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) continue;
-          this.workingTerminals.clear();
-          for (const addr of nextWorking) this.workingTerminals.add(addr);
+          this.liveTerminals.clear();
+          for (const [addr, term] of nextTerminals) this.liveTerminals.set(addr, term);
           this.syncAllTyping();
         } catch (error) {
           if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) continue;
-          this.workingTerminals.clear();
+          this.liveTerminals.clear();
           this.syncAllTyping();
           this.report(error);
         }
@@ -841,6 +950,20 @@ export class Bridge {
     } finally {
       this.resyncInFlight = false;
     }
+  }
+
+  private typingTargetHc(binding: Binding): string | undefined {
+    if (binding.owned) {
+      if (!binding.hc) return undefined;
+      const term = this.liveTerminals.get(binding.hc);
+      return term?.state === "live" && extractStatusState(term.status) === "working" ? binding.hc : undefined;
+    }
+    for (const term of this.liveTerminals.values()) {
+      if (term.state === "live" && term.labels?.lmk === binding.fp && extractStatusState(term.status) === "working") {
+        return term.address;
+      }
+    }
+    return undefined;
   }
 
   private syncAllTyping(): void {
@@ -851,26 +974,30 @@ export class Bridge {
     }
   }
 
-  private syncTypingForHc(addr: string): void {
+  private syncTypingForTerminal(addr: string, ...lmkFps: Array<string | undefined>): void {
     if (!this.started || this.typingIntervalMs() <= 0) return;
+    const matched = new Set<string>();
+    const fps = new Set(lmkFps.filter((fp): fp is string => Boolean(fp)));
     for (const [key, binding] of this.bindingOfConv) {
-      if (binding.owned && binding.hc === addr) this.syncTypingForConv(key);
+      if ((binding.owned && binding.hc === addr) || (!binding.owned && fps.has(binding.fp))) {
+        matched.add(key);
+      }
     }
-    for (const [key, entry] of [...this.typingActive]) {
-      if (entry.hc === addr) this.syncTypingForConv(key);
+    for (const [key, entry] of this.typingActive) {
+      if (entry.hc === addr) matched.add(key);
     }
+    for (const key of matched) this.syncTypingForConv(key);
   }
 
   private syncTypingForConv(key: string): void {
     if (!this.started || this.typingIntervalMs() <= 0 || this.abort.signal.aborted) return;
     const binding = this.bindingOfConv.get(key);
-    const shouldType = Boolean(binding?.owned && binding.hc && this.workingTerminals.has(binding.hc));
+    const hcAddr = binding ? this.typingTargetHc(binding) : undefined;
     const existing = this.typingActive.get(key);
-    if (!shouldType) {
+    if (!hcAddr) {
       if (existing) this.stopTyping(key);
       return;
     }
-    const hcAddr = binding!.hc!;
     if (existing) {
       if (existing.hc === hcAddr) return;
       this.stopTyping(key);
@@ -920,7 +1047,7 @@ export class Bridge {
     if (intervalMs <= 0 || entry.stopped || entry.inFlight || this.abort.signal.aborted) return;
     if (this.typingActive.get(key) !== entry) return;
     const binding = this.bindingOfConv.get(key);
-    if (!binding?.owned || binding.hc !== entry.hc || !this.workingTerminals.has(entry.hc)) {
+    if (!binding || this.typingTargetHc(binding) !== entry.hc) {
       this.stopTyping(key);
       return;
     }
@@ -939,7 +1066,7 @@ export class Bridge {
     }
     if (entry.stopped || this.abort.signal.aborted || this.typingActive.get(key) !== entry) return;
     const latest = this.bindingOfConv.get(key);
-    if (!latest?.owned || latest.hc !== entry.hc || !this.workingTerminals.has(entry.hc)) {
+    if (!latest || this.typingTargetHc(latest) !== entry.hc) {
       this.stopTyping(key);
       return;
     }
@@ -956,11 +1083,43 @@ export class Bridge {
     if (!this.started || intervalMs <= 0 || this.abort.signal.aborted) return;
     const key = conversationKey(conv);
     const binding = this.bindingOfConv.get(key);
-    if (!binding?.owned) return;
+    if (!binding) return;
     const postSendDelayMs = Math.max(0, this.config.typingPostSendDelayMs ?? Math.min(intervalMs, DEFAULT_TYPING_POST_SEND_MS));
     this.typingNextAt.set(key, Date.now() + postSendDelayMs);
     const active = this.typingActive.get(key);
     if (active) this.scheduleTyping(key, active);
+  }
+
+  private syncWhereLabel(binding: Binding): void {
+    if (!binding.owned || !binding.hc || !this.hc.label) return;
+    const topicName = this.topicNameOfConv.get(conversationKey(binding.conv));
+    if (!topicName) return;
+    const where = formatWhereLabel(topicName);
+    if (!where) return;
+    const live = this.liveTerminals.get(binding.hc);
+    if (live && (live.labels?.where ?? live.where) === where) return;
+    void this.hc.label(binding.hc, { where }).catch((err) => this.report(err));
+  }
+
+  private syncAllKnownWhereLabels(): void {
+    if (!this.hc.label) return;
+    for (const binding of this.bindingOfConv.values()) {
+      if (binding.owned && binding.hc && this.liveTerminals.has(binding.hc)) {
+        this.syncWhereLabel(binding);
+      }
+    }
+  }
+
+  private noteTopicName(conv: Conversation, rawName: string): void {
+    if (conv.message_thread_id === undefined) return;
+    const name = normalizeTopicName(rawName);
+    if (!name) return;
+    const key = conversationKey(conv);
+    if (this.topicNameOfConv.get(key) !== name) {
+      this.record({ topicName: conv, name });
+    }
+    const binding = this.bindingOfConv.get(key);
+    if (binding) this.syncWhereLabel(binding);
   }
 
   private maybeDiscoverResumeId(binding: Binding): void {
@@ -1097,6 +1256,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       ?? this.pendingHarness.get(key)
       ?? this.defaultHarness;
 
+    let spawnedWhere = "";
     const launchAttempt = async (savedFp?: string): Promise<{ fp: string; addr: string; resumeId?: string; launchId?: string; launchedAtMs?: number }> => {
       mkdirSync(this.readyDir, { recursive: true, mode: 0o700 });
       const launchId = randomUUID();
@@ -1118,12 +1278,23 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         launchId,
       });
       const hcName = `tg-${String(conv.chat_id).replace("-", "g")}-${conv.message_thread_id ?? 0}`;
+      const topicAtLaunch = this.topicNameOfConv.get(key);
+      const whereAtLaunch = topicAtLaunch ? formatWhereLabel(topicAtLaunch) : "";
+      spawnedWhere = whereAtLaunch;
       let addr: string | undefined;
       try {
         addr = await this.hc.spawn({
           name: hcName,
           cwd: this.config.cwd,
-          labels: { owner: "tg-bot3", bot: this.config.botLabel, conv: key, scope, harness, group: endpoint.group },
+          labels: {
+            owner: "tg-bot3",
+            bot: this.config.botLabel,
+            conv: key,
+            scope,
+            harness,
+            group: endpoint.group,
+            ...(whereAtLaunch ? { where: whereAtLaunch } : {}),
+          },
           join: endpoint.group,
           readyFile,
           session: savedFp,
@@ -1206,22 +1377,67 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       ...(launched.launchId ? { launchId: launched.launchId, launchedAtMs: launched.launchedAtMs } : {}),
       hc: launched.addr,
     });
+    const bound = this.bindingOfConv.get(key);
+    const currentTopic = this.topicNameOfConv.get(key);
+    if (bound && currentTopic && formatWhereLabel(currentTopic) !== spawnedWhere) {
+      this.syncWhereLabel(bound);
+    }
     return launched.fp;
+  }
+
+  private async lookupHcTopicName(fp: string): Promise<string | undefined> {
+    const pickFrom = (term: HcTerminal | null | undefined): string | undefined => {
+      if (!term || term.state !== "live") return undefined;
+      return topicNameFromHint(term.labels?.where ?? term.where)
+        ?? topicNameFromHint(term.labels?.name)
+        ?? topicNameFromHint(term.name);
+    };
+    for (const term of this.liveTerminals.values()) {
+      if (term.state === "live" && term.labels?.lmk === fp) {
+        const name = pickFrom(term);
+        if (name) return name;
+      }
+    }
+    if (!this.hc.listLive) return undefined;
+    try {
+      const matches = await this.hc.listLive({ lmk: fp }, this.abort.signal);
+      for (const match of matches) {
+        const direct = topicNameFromHint(match.labels?.where ?? match.where) ?? topicNameFromHint(match.labels?.name);
+        if (direct) return direct;
+        if (!match.labels) {
+          const full = await this.hc.get(match.address).catch(() => null);
+          const fromFull = pickFrom(full);
+          if (fromFull) return fromFull;
+        }
+        const fromName = topicNameFromHint(match.name);
+        if (fromName) return fromName;
+      }
+    } catch {
+      // Best-effort: hc outage must never block letmeknow topic creation.
+    }
+    return undefined;
   }
 
   private async createOwnerTopic(fp: string): Promise<number> {
     const endpoint = this.endpoints.owner!;
     const { members } = await endpoint.call(["members", "--all"]);
-    const others = new Set<string>([
-      ...members.map((m: Json) => m.fp),
-      ...[...this.bindingOfFp.values()].filter((b) => b.scope === "owner").map((b) => b.fp),
-    ]);
-    others.delete(fp);
-    let name = fp.slice(0, 4);
-    while (name.length < fp.length && [...others].some((other) => other.startsWith(name))) name = fp.slice(0, name.length + 1);
+    const memberList: Json[] = Array.isArray(members) ? members : [];
+    const member = memberList.find((m) => m?.fp === fp);
+    let name = (await this.lookupHcTopicName(fp)) ?? topicNameFromHint(member?.intro);
+    if (!name) {
+      const others = new Set<string>([
+        ...memberList.map((m) => m.fp),
+        ...[...this.bindingOfFp.values()].filter((b) => b.scope === "owner").map((b) => b.fp),
+      ]);
+      others.delete(fp);
+      let prefix = fp.slice(0, 4);
+      while (prefix.length < fp.length && [...others].some((other) => other.startsWith(prefix))) prefix = fp.slice(0, prefix.length + 1);
+      name = prefix;
+    }
     const created = await this.telegram.send(conversation(this.config.owner.chat), { method: "createForumTopic", name }) as Json;
     const conv = conversation(this.config.owner.chat, created.message_thread_id);
     this.record({ bind: conv, fp, scope: "owner", group: endpoint.group, owned: false });
+    this.noteTopicName(conv, name);
     return created.message_thread_id;
   }
 
@@ -1303,6 +1519,11 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
           return this.telegram.send(conversation(this.config.owner.chat, await this.createOwnerTopic(from)), request, { raw: true });
         });
         if (clearsTelegramTyping(request.method)) this.noteOutboundTypingClear(target);
+        if (request.method === "editForumTopic" && typeof request.name === "string" && target.message_thread_id !== undefined) {
+          this.noteTopicName(target, request.name);
+        } else if (request.method === "createForumTopic" && typeof request.name === "string" && typeof result?.message_thread_id === "number") {
+          this.noteTopicName(conversation(allowedChat, result.message_thread_id), request.name);
+        }
 
         const foreignTopic = explicitThread && (!binding || (request.message_thread_id ?? 0) !== (binding.conv.message_thread_id ?? 0));
         if (!foreignTopic) this.recordTelegramResult(allowedChat, scope, id, from, result);
@@ -1419,6 +1640,13 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       const prev = this.bindingOfConv.get(key);
       if (prev && (!entry.hc || prev.hc === entry.hc)) prev.hc = undefined;
       this.syncTypingForConv(key);
+      return;
+    }
+    if ("topicName" in entry) {
+      const key = conversationKey(entry.topicName);
+      const name = normalizeTopicName(entry.name);
+      if (name) this.topicNameOfConv.set(key, name);
+      else this.topicNameOfConv.delete(key);
       return;
     }
     if ("nextHarness" in entry) {

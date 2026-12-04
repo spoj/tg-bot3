@@ -26,7 +26,11 @@ if (command === "listen") {
     count = events.length;
   }, 10);
 } else if (command === "members") {
-  console.log(JSON.stringify({ members: [{ fp: "aaaa1" }, { fp: "aaaa2" }] }));
+  const membersFile = state("members.json");
+  const members = existsSync(membersFile)
+    ? JSON.parse(readFileSync(membersFile, "utf8"))
+    : [{ fp: "aaaa1" }, { fp: "aaaa2" }];
+  console.log(JSON.stringify({ members }));
 } else if (command === "send") {
   const toIdx = args.indexOf("--to");
   const targetFp = toIdx >= 0 ? args[toIdx + 1] : undefined;

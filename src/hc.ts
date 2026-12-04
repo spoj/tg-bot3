@@ -11,6 +11,8 @@ export type HcStatus = { state?: string; msg?: string };
 export type HcTerminal = {
   address: string;
   state: "live" | "finished";
+  name?: string | null;
+  where?: string;
   parent?: string | null;
   status?: HcStatus | null;
   labels?: Record<string, string>;
@@ -21,7 +23,9 @@ export type HcTerminal = {
 
 export type HcWatchEvent =
   | { type: "snapshot"; terminals: HcTerminal[] }
+  | { type: "created"; terminal: HcTerminal }
   | { type: "status"; address: string; status: HcStatus | null }
+  | { type: "labels"; address: string; labels: Record<string, string> }
   | { type: "ended"; address: string }
   | { type: "missed" }
   | { type: "disconnected" };
@@ -54,9 +58,10 @@ export interface HcClient {
   get(address: string): Promise<HcTerminal | null>;
   isReapable(address: string): Promise<boolean>;
   killAndRemove(address: string): Promise<void>;
+  label?(address: string, labels: Record<string, string>): Promise<void>;
   listLive?(labels?: Record<string, string>, signal?: AbortSignal): Promise<HcTerminal[]>;
   watchEvents?(
-    labels: Record<string, string>,
+    labels: Record<string, string> | undefined,
     onEvent: (event: HcWatchEvent) => void,
     options?: HcWatchOptions,
   ): HcEventSubscription;
@@ -80,13 +85,25 @@ function normalizeStatus(raw: unknown): HcStatus | null {
   return null;
 }
 
+function normalizeLabels(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
 function normalizeTerminal(raw: any): HcTerminal {
+  const labels = normalizeLabels(raw?.labels);
   return {
     address: String(raw?.address ?? ""),
     state: raw?.state === "live" ? "live" : "finished",
+    name: typeof raw?.name === "string" ? raw.name : null,
+    where: typeof raw?.where === "string" ? raw.where : labels?.where,
     parent: raw?.parent ?? null,
     status: normalizeStatus(raw?.status),
-    labels: raw?.labels && typeof raw.labels === "object" ? raw.labels : undefined,
+    labels,
     argv: Array.isArray(raw?.argv) ? raw.argv.map(String) : undefined,
     pid: typeof raw?.pid === "number" ? raw.pid : undefined,
     created_ms: typeof raw?.created_ms === "number" ? raw.created_ms : undefined,
@@ -143,9 +160,21 @@ export class Hc implements HcClient {
   async get(address: string): Promise<HcTerminal | null> {
     try {
       const { stdout } = await exec(this.command, ["get", "--json", address]);
-      return JSON.parse(stdout) as HcTerminal;
+      return normalizeTerminal(JSON.parse(stdout));
     } catch (error: any) {
       if (error?.code === 3 || /not_found/.test(String(error?.stderr ?? error?.stdout ?? ""))) return null;
+      throw error;
+    }
+  }
+
+  async label(address: string, labels: Record<string, string>): Promise<void> {
+    const pairs = Object.entries(labels).map(([k, v]) => `${k}=${v}`);
+    if (!pairs.length) return;
+    try {
+      await exec(this.command, ["label", "--json", address, ...pairs]);
+    } catch (error: any) {
+      const msg = String(error?.stderr ?? error?.stdout ?? "");
+      if (error?.code === 3 || error?.code === 11 || /not_found|finished/.test(msg)) return;
       throw error;
     }
   }
@@ -191,12 +220,12 @@ export class Hc implements HcClient {
   }
 
   watchEvents(
-    labels: Record<string, string>,
+    labels: Record<string, string> | undefined,
     onEvent: (event: HcWatchEvent) => void,
     options: HcWatchOptions = {},
   ): HcEventSubscription {
     const args = ["events", "--json"];
-    for (const [k, v] of Object.entries(labels)) args.push("--label", `${k}=${v}`);
+    for (const [k, v] of Object.entries(labels ?? {})) args.push("--label", `${k}=${v}`);
     const baseBackoffMs = options.reconnectBaseMs ?? 500;
     const maxBackoffMs = options.reconnectMaxMs ?? 5_000;
 
@@ -261,8 +290,11 @@ export class Hc implements HcClient {
             if (params.data?.state === "finished") {
               onEvent({ type: "ended", address });
             } else {
-              onEvent({ type: "status", address, status: normalizeStatus(params.data?.status) });
+              onEvent({ type: "created", terminal: normalizeTerminal({ ...params.data, address }) });
             }
+            return true;
+          case "labels":
+            onEvent({ type: "labels", address, labels: normalizeLabels(params.data?.labels) ?? {} });
             return true;
           case "finished":
           case "removed":
