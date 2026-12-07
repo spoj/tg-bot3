@@ -1407,3 +1407,102 @@ test("unmanaged local hc-lmk terminals matched by labels.lmk emit live typing, t
   await bridge.reapIdle(Date.now() + 10_000);
   assert.deepEqual(hc.killed, []);
 });
+
+test("reaped and resumed legacy topics sync hc where from timeline backfill, pre-reap terminal where, and reply_to_message fallback", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tg-bot3-reap-where-"));
+
+  // Seed historical timeline.jsonl predating topicName persistence in lmk-state.jsonl:
+  // - thread 601: created as "Hi I wanna start...", later renamed via agent editForumTopic to "20k Seed Venture" (currently live without where)
+  // - thread 602: created via bot createForumTopic as "Work Briefs" (currently reaped, woken via cron wake with no forum_topic_* fields)
+  const timelineSeed = [
+    {
+      seq: 1, t: "2026-11-01T00:00:00Z", type: "telegram.message",
+      conversation: { chat_id: OWNER_CHAT, message_thread_id: 601 },
+      payload: { message_id: 1, forum_topic_created: { name: "Hi I wanna start..." } },
+    },
+    {
+      seq: 2, t: "2026-11-01T00:01:00Z", type: "telegram.sent",
+      conversation: { chat_id: OWNER_CHAT, message_thread_id: 601 },
+      request: { method: "editForumTopic", name: "20k Seed Venture" },
+      response: true,
+    },
+    {
+      seq: 3, t: "2026-11-02T00:00:00Z", type: "telegram.sent",
+      conversation: { chat_id: OWNER_CHAT },
+      request: { method: "createForumTopic", name: "Work Briefs" },
+      response: { message_thread_id: 602, name: "Work Briefs" },
+    },
+  ];
+  writeFileSync(path.join(dir, "timeline.jsonl"), timelineSeed.map((r) => JSON.stringify(r) + "\n").join(""));
+
+  const { telegram, bridge, timeline, hc, wait } = setup(t, {
+    dir,
+    typingIntervalMs: 40,
+    entries: [
+      // 601: live resumed terminal missing where
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 601 }, fp: "fp_601", scope: "owner", group: "G_OWNER", owned: true, harness: "agy", resumeId: "aaaa0000-0000-4000-8000-000000000601", hc: "t_601" },
+      // 602: reaped binding (hc cleared) woken via host wake
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 602 }, fp: "fp_602", scope: "owner", group: "G_OWNER", owned: true, harness: "agy", resumeId: "aaaa0000-0000-4000-8000-000000000602", hc: "t_old_602" },
+      { reaped: { chat_id: OWNER_CHAT, message_thread_id: 602 }, hc: "t_old_602" },
+      // 603: live legacy terminal with manual where label (no timeline or topicName entry) -> reap + resume preserves where
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 603 }, fp: "fp_603", scope: "owner", group: "G_OWNER", owned: true, harness: "agy", resumeId: "aaaa0000-0000-4000-8000-000000000603", hc: "t_603" },
+      // 604: already-reaped legacy binding with neither timeline nor topicName -> learns reply_to_message.forum_topic_created on resume
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 604 }, fp: "fp_604", scope: "owner", group: "G_OWNER", owned: true, harness: "agy", resumeId: "aaaa0000-0000-4000-8000-000000000604", hc: "t_old_604" },
+      { reaped: { chat_id: OWNER_CHAT, message_thread_id: 604 }, hc: "t_old_604" },
+    ],
+    initialTerminals: [
+      { address: "t_601", state: "live", status: { state: "done" }, labels: { owner: "tg-bot3", bot: "test" } },
+      { address: "t_603", state: "live", status: { state: "done" }, labels: { owner: "tg-bot3", bot: "test", where: "tg:Legacy Custom" } },
+    ],
+  });
+
+  // 1. Initial hc snapshot automatically relabels live t_601 from timeline backfill ("20k Seed Venture"), leaving t_603 ("tg:Legacy Custom") intact.
+  await sleep(30);
+  assert.equal(hc.terminals.get("t_601")?.labels?.where, "tg:20k Seed Venture");
+  assert.equal(hc.terminals.get("t_603")?.labels?.where, "tg:Legacy Custom");
+
+  // 2. Cron wake on reaped 602 (no Telegram forum_topic_* fields) respawns with where="tg:Work Briefs".
+  const wakeRec = timeline.publish({
+    type: "wake",
+    conversation: { chat_id: OWNER_CHAT, message_thread_id: 602 },
+    message: "morning brief",
+  });
+  bridge.wake(wakeRec);
+  await wait("owner-calls.jsonl", 1);
+  assert.equal(hc.spawns.length, 1);
+  assert.equal(hc.spawns[0]!.spec.labels.where, "tg:Work Briefs");
+
+  // 3. Reaping t_603 snapshots its live where before killing it; resuming with stale reply_to_message.forum_topic_created keeps "tg:Legacy Custom".
+  hc.reapable.add("t_603");
+  await bridge.reapIdle(Date.now() + 10_000);
+  assert.deepEqual(hc.killed, ["t_603"]);
+
+  await telegram.bot.handleUpdate({
+    update_id: 10,
+    message: {
+      message_id: 901, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 603,
+      reply_to_message: { message_id: 900, forum_topic_created: { name: "Stale Implicit...", icon_color: 1, is_name_implicit: true } },
+      text: "resume 603",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 2);
+  assert.equal(hc.spawns.length, 2);
+  assert.equal(hc.spawns[1]!.spec.labels.where, "tg:Legacy Custom");
+
+  // 4. Already-reaped 604 with no prior topicName learns reply_to_message.forum_topic_created on resume.
+  await telegram.bot.handleUpdate({
+    update_id: 11,
+    message: {
+      message_id: 903, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 604,
+      reply_to_message: { message_id: 902, forum_topic_created: { name: "Fallback Topic", icon_color: 1 } },
+      text: "resume 604",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 3);
+  assert.equal(hc.spawns.length, 3);
+  assert.equal(hc.spawns[2]!.spec.labels.where, "tg:Fallback Topic");
+  await bridge.stop();
+  rmSync(dir, { recursive: true, force: true });
+});

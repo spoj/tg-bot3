@@ -462,12 +462,69 @@ export class Bridge {
       owner: new LmkEndpoint("owner", config.owner, config.letmeknow, this.abort, onEvent, onError),
       local: config.local ? new LmkEndpoint("local", config.local, config.letmeknow, this.abort, onEvent, onError) : undefined,
     };
+    this.seedTopicNamesFromTimeline();
     if (existsSync(this.statePath)) {
       chmodSync(this.statePath, 0o600);
       const bytes = readFileSync(this.statePath);
       const end = bytes.lastIndexOf(10) + 1;
       if (end < bytes.length) truncateSync(this.statePath, end);
       for (const line of bytes.subarray(0, end).toString("utf8").split("\n")) if (line) this.apply(JSON.parse(line));
+    }
+  }
+
+  private seedTopicNamesFromTimeline(): void {
+    const timelinePath = path.join(this.stateDir, "timeline.jsonl");
+    if (!existsSync(timelinePath)) return;
+    const text = readFileSync(timelinePath, "utf8");
+    let start = 0;
+    while (start < text.length) {
+      const nl = text.indexOf("\n", start);
+      const end = nl === -1 ? text.length : nl;
+      const line = text.slice(start, end);
+      start = end + 1;
+      if (!line || (!line.includes("forum_topic") && !line.includes("ForumTopic"))) continue;
+      let rec: Json;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const type = typeof rec?.type === "string" ? rec.type : "";
+      const conv = rec?.conversation;
+      const chatId = typeof conv?.chat_id === "number" ? conv.chat_id : undefined;
+      const threadId = typeof conv?.message_thread_id === "number" ? conv.message_thread_id : undefined;
+      if (chatId === undefined) continue;
+      if (type === "telegram.sent") {
+        const req = rec?.request;
+        const method = typeof req?.method === "string" ? req.method : "";
+        const name = typeof req?.name === "string" ? normalizeTopicName(req.name) : undefined;
+        if (!name) continue;
+        if (method === "editForumTopic") {
+          const targetThread = typeof req?.message_thread_id === "number" ? req.message_thread_id : threadId;
+          if (targetThread !== undefined) {
+            this.topicNameOfConv.set(conversationKey(conversation(chatId, targetThread)), name);
+          }
+        } else if (method === "createForumTopic") {
+          const createdThread = typeof rec?.response?.message_thread_id === "number" ? rec.response.message_thread_id : threadId;
+          if (createdThread !== undefined) {
+            this.topicNameOfConv.set(conversationKey(conversation(chatId, createdThread)), name);
+          }
+        }
+      } else if (type.startsWith("telegram.") && threadId !== undefined) {
+        const p = rec?.payload;
+        if (!p || typeof p !== "object") continue;
+        const key = conversationKey(conversation(chatId, threadId));
+        if (typeof p.forum_topic_edited?.name === "string") {
+          const name = normalizeTopicName(p.forum_topic_edited.name);
+          if (name) this.topicNameOfConv.set(key, name);
+        } else if (typeof p.forum_topic_created?.name === "string") {
+          const name = normalizeTopicName(p.forum_topic_created.name);
+          if (name) this.topicNameOfConv.set(key, name);
+        } else if (!this.topicNameOfConv.has(key) && typeof p.reply_to_message?.forum_topic_created?.name === "string") {
+          const name = normalizeTopicName(p.reply_to_message.forum_topic_created.name);
+          if (name) this.topicNameOfConv.set(key, name);
+        }
+      }
     }
   }
 
@@ -549,7 +606,11 @@ export class Bridge {
     if (written && conv.message_thread_id !== undefined) {
       const editedTopic = typeof body.forum_topic_edited?.name === "string" ? body.forum_topic_edited.name : undefined;
       const createdTopic = typeof body.forum_topic_created?.name === "string" ? body.forum_topic_created.name : undefined;
-      const replyCreatedTopic = !existing && !this.topicNameOfConv.has(key)
+      const existingLive = existing?.hc ? this.liveTerminals.get(existing.hc) : undefined;
+      const preserveLegacyWhere = Boolean(
+        existing?.hc && (existingLive ? Boolean(existingLive.labels?.where ?? existingLive.where) : this.hcEventEpoch === 0),
+      );
+      const replyCreatedTopic = !this.topicNameOfConv.has(key) && !preserveLegacyWhere
         && typeof body.reply_to_message?.forum_topic_created?.name === "string"
         ? body.reply_to_message.forum_topic_created.name
         : undefined;
@@ -648,6 +709,7 @@ export class Bridge {
         if (now - current.lastActiveMs < idleMs) return;
         if (!(await this.hc.isReapable(addr))) return;
         this.maybeDiscoverResumeId(current);
+        await this.preserveWhereBeforeReap(current, addr);
         await this.hc.killAndRemove(addr);
         this.record({ reaped: current.conv, hc: addr });
       });
@@ -715,6 +777,7 @@ export class Bridge {
           }
           this.maybeDiscoverResumeId(current);
           const addr = current.hc;
+          await this.preserveWhereBeforeReap(current, addr);
           await this.hc.killAndRemove(addr);
           this.record({ reaped: current.conv, hc: addr });
         } else {
@@ -940,6 +1003,7 @@ export class Bridge {
           this.liveTerminals.clear();
           for (const [addr, term] of nextTerminals) this.liveTerminals.set(addr, term);
           this.syncAllTyping();
+          this.syncAllKnownWhereLabels();
         } catch (error) {
           if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) continue;
           this.liveTerminals.clear();
@@ -1122,6 +1186,17 @@ export class Bridge {
     if (binding) this.syncWhereLabel(binding);
   }
 
+  private async preserveWhereBeforeReap(binding: Binding, addr: string): Promise<void> {
+    if (binding.conv.message_thread_id === undefined) return;
+    const key = conversationKey(binding.conv);
+    if (this.topicNameOfConv.has(key)) return;
+    const term = this.liveTerminals.get(addr) ?? await this.hc.get(addr);
+    const hinted = topicNameFromHint(term?.labels?.where ?? term?.where);
+    if (hinted) {
+      this.record({ topicName: binding.conv, name: hinted });
+    }
+  }
+
   private maybeDiscoverResumeId(binding: Binding): void {
     if (!binding.owned || binding.resumeId || !binding.launchId || !binding.harness) return;
     const basePreset = this.harnesses.basePreset(binding.harness);
@@ -1160,6 +1235,7 @@ export class Bridge {
         );
       }
       this.maybeDiscoverResumeId(binding);
+      await this.preserveWhereBeforeReap(binding, addr);
       await this.hc.killAndRemove(addr);
       this.record({ reaped: binding.conv, hc: addr });
       return this.launchOrResume(binding.conv, binding.scope, {
