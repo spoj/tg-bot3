@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { GrammyError, InputFile } from "grammy";
+import type { CodexThreadNamer } from "./codex.ts";
 import {
   discoverResumeId,
   formatLaunchMarker,
@@ -51,6 +52,7 @@ export type BridgeConfig = {
   typingPostSendDelayMs?: number;
   agyBrainDir?: string;
   codexSessionsDir?: string;
+  nameCodexThread?: CodexThreadNamer;
 };
 
 type Binding = {
@@ -61,6 +63,7 @@ type Binding = {
   owned: boolean;
   harness?: string;
   resumeId?: string;
+  codexName?: string;
   launchId?: string;
   launchedAtMs?: number;
   hc?: string;
@@ -875,7 +878,7 @@ export class Bridge {
           }
         }
         this.syncAllTyping();
-        this.syncAllKnownWhereLabels();
+        this.syncLiveTopicNames();
         return;
       case "created":
         this.hcEventEpoch += 1;
@@ -1040,7 +1043,7 @@ export class Bridge {
           this.liveTerminals.clear();
           for (const [addr, term] of nextTerminals) this.liveTerminals.set(addr, term);
           this.syncAllTyping();
-          this.syncAllKnownWhereLabels();
+          this.syncLiveTopicNames();
         } catch (error) {
           if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) continue;
           this.liveTerminals.clear();
@@ -1202,11 +1205,34 @@ export class Bridge {
     void this.hc.label(binding.hc, { where }).catch((err) => this.report(err));
   }
 
-  private syncAllKnownWhereLabels(): void {
-    if (!this.hc.label) return;
+  private codexTitle(conv: Conversation): string {
+    const topic = this.topicNameOfConv.get(conversationKey(conv))?.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim();
+    if (topic && !/^\/new(?:@\w+)?(?:\s|$)/i.test(topic)) return topic;
+    return `tg ${conv.message_thread_id ?? conv.chat_id}`;
+  }
+
+  private syncCodexName(binding: Binding): void {
+    const nameThread = this.config.nameCodexThread;
+    if (!nameThread || !binding.owned || !binding.resumeId || !binding.harness) return;
+    const bin = this.harnesses.localCodexBin(binding.harness);
+    if (!bin) return;
+    const key = conversationKey(binding.conv);
+    const threadId = binding.resumeId;
+    // Coalesce edits and serialize them with /new, launch, and reap.
+    void this.enqueue(binding.conv, async () => {
+      if (this.bindingOfConv.get(key) !== binding || this.abort.signal.aborted) return;
+      const name = this.codexTitle(binding.conv);
+      if (binding.codexName === name) return;
+      await nameThread({ bin, cwd: this.config.cwd, threadId, name, signal: this.abort.signal });
+      binding.codexName = name;
+    }).catch((err) => this.report(err));
+  }
+
+  private syncLiveTopicNames(): void {
     for (const binding of this.bindingOfConv.values()) {
       if (binding.owned && binding.hc && this.liveTerminals.has(binding.hc)) {
         this.syncWhereLabel(binding);
+        if (!binding.codexName && this.topicNameOfConv.has(conversationKey(binding.conv))) this.syncCodexName(binding);
       }
     }
   }
@@ -1220,7 +1246,10 @@ export class Bridge {
       this.record({ topicName: conv, name });
     }
     const binding = this.bindingOfConv.get(key);
-    if (binding) this.syncWhereLabel(binding);
+    if (binding) {
+      this.syncWhereLabel(binding);
+      this.syncCodexName(binding);
+    }
   }
 
   private async preserveWhereBeforeReap(binding: Binding, addr: string): Promise<void> {
@@ -1247,6 +1276,7 @@ export class Bridge {
     });
     if (discovered) {
       this.record({ resume: binding.conv, fp: binding.fp, resumeId: discovered });
+      this.syncCodexName(binding);
     }
   }
 
@@ -1369,6 +1399,23 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       ?? this.pendingHarness.get(key)
       ?? this.defaultHarness;
 
+    let preparedId = opts.resumeId;
+    let preparedName: string | undefined;
+    const bin = this.harnesses.localCodexBin(harness);
+    if (bin && this.config.nameCodexThread) {
+      const name = this.codexTitle(conv);
+      try {
+        preparedId = await this.config.nameCodexThread({
+          bin, cwd: this.config.cwd, threadId: preparedId, name, signal: this.abort.signal,
+        });
+        preparedName = name;
+      } catch (error) {
+        this.abort.signal.throwIfAborted();
+        // Older Codex versions can still launch and discover their ID by marker.
+        this.report(error);
+      }
+    }
+
     let spawnedWhere = "";
     const launchAttempt = async (savedFp?: string): Promise<{ fp: string; addr: string; resumeId?: string; launchId?: string; launchedAtMs?: number }> => {
       mkdirSync(this.readyDir, { recursive: true, mode: 0o700 });
@@ -1387,7 +1434,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         promptFile,
         agentsMdPath: hasAgentsMd ? agentsMd : undefined,
         bridgeSession: endpoint.session,
-        resumeId: opts.resumeId,
+        resumeId: preparedId,
         launchId,
       });
       const hcName = `tg-${String(conv.chat_id).replace("-", "g")}-${conv.message_thread_id ?? 0}`;
@@ -1492,6 +1539,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     });
     const bound = this.bindingOfConv.get(key);
     const currentTopic = this.topicNameOfConv.get(key);
+    if (bound && preparedName) {
+      bound.codexName = preparedName;
+      if (preparedName !== this.codexTitle(conv)) this.syncCodexName(bound);
+    }
     if (bound && currentTopic && formatWhereLabel(currentTopic) !== spawnedWhere) {
       this.syncWhereLabel(bound);
     }

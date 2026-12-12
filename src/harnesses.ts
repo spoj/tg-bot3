@@ -236,6 +236,13 @@ export class HarnessRegistry {
     return resolved ? this.entries.get(resolved)?.basePreset : undefined;
   }
 
+  localCodexBin(name: string): string | undefined {
+    const entry = this.entries.get(this.resolveName(name) ?? "");
+    if (entry?.basePreset !== "codex") return undefined;
+    if (entry.override?.args?.some((arg) => /^--(?:remote|cloud)(?:=|$)/.test(arg))) return undefined;
+    return entry.override?.bin ?? entry.preset.defaultBin;
+  }
+
   buildLaunch(name: string, ctx: Omit<HarnessLaunchContext, "override">): HarnessLaunchPlan {
     const resolved = this.resolveName(name);
     if (!resolved) {

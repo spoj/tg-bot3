@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Bridge, type EndpointConfig, type OwnerConfig } from "./bridge.ts";
+import { nameCodexThread } from "./codex.ts";
 import type { HarnessConfigMap } from "./harnesses.ts";
 import { Hc, type DeliverMode } from "./hc.ts";
 import { Telegram } from "./telegram.ts";
@@ -85,6 +86,7 @@ bridge = new Bridge(
     cwd,
     harness: config.harness,
     harnesses: config.harnesses,
+    nameCodexThread,
     agy: config.agy,
     deliver: config.deliver,
     botLabel: (path.basename(stateDir) === "bot" ? path.basename(path.dirname(stateDir)) : path.basename(stateDir)) || "default",
