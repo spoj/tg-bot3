@@ -424,6 +424,7 @@ test("multi-chat isolation: owner spawns in G_OWNER, Daisy spawns in G_LOCAL, bu
   assert.equal(hc.spawns.length, 1);
   const s0 = hc.spawns[0]!;
   assert.equal(s0.spec.join, "G_OWNER");
+  assert.equal(s0.spec.lmkHome, path.dirname(state("test")));
   assert.equal(s0.spec.deliver, "always");
   assert.equal(s0.spec.labels.harness, "agy");
   assert.equal(s0.spec.argv[0], "agy");

@@ -314,6 +314,7 @@ class LmkEndpoint {
   readonly scope: Scope;
   readonly session: string;
   readonly group: string;
+  readonly home?: string;
   private readonly spec: string;
   private readonly env = { ...process.env, LETMEKNOW_SESSION: undefined };
   private readonly abort: AbortController;
@@ -336,6 +337,8 @@ class LmkEndpoint {
     this.session = config.session;
     this.group = config.group;
     this.spec = config.letmeknow ?? defaultCmd;
+    const { shared } = parseCommand(this.spec);
+    this.home = shared[0] === "--home" ? shared[1] : shared[0]?.slice("--home=".length);
     this.abort = abort;
     this.onEvent = onEvent;
     this.onError = onError;
@@ -370,7 +373,9 @@ class LmkEndpoint {
         for await (const line of lines) {
           if (this.abort.signal.aborted) break;
           try {
-            await this.onEvent(this.scope, JSON.parse(line), log);
+            const event = JSON.parse(line);
+            if (event.group && event.group !== this.group) continue;
+            await this.onEvent(this.scope, event, log);
           } catch (error) {
             this.onError(error);
           }
@@ -400,7 +405,7 @@ class LmkEndpoint {
     const ready = await this.ready;
     if (!ready) throw new Error(`letmeknow listener (${this.scope}) has not started`);
     this.abort.signal.throwIfAborted();
-    const call = run(ready.bin, [...this.shared, "--session", this.session, ...args, ...(text === undefined ? [] : ["-"])], {
+    const call = run(ready.bin, [...this.shared, "--session", this.session, ...args, "--group", this.group, ...(text === undefined ? [] : ["-"])], {
       env: this.env, signal: this.abort.signal,
     });
     call.child.stdin!.on("error", () => {});
@@ -1296,6 +1301,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
             ...(whereAtLaunch ? { where: whereAtLaunch } : {}),
           },
           join: endpoint.group,
+          lmkHome: endpoint.home,
           readyFile,
           session: savedFp,
           deliver: this.config.deliver ?? "always",
@@ -1421,7 +1427,9 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
   private async createOwnerTopic(fp: string): Promise<number> {
     const endpoint = this.endpoints.owner!;
     const { members } = await endpoint.call(["members", "--all"]);
-    const memberList: Json[] = Array.isArray(members) ? members : [];
+    const memberList: Json[] = Array.isArray(members)
+      ? members.flatMap((member: Json) => [member, ...(Array.isArray(member.routes) ? member.routes : [])])
+      : [];
     const member = memberList.find((m) => m?.fp === fp);
     let name = (await this.lookupHcTopicName(fp)) ?? topicNameFromHint(member?.intro);
     if (!name) {
@@ -1430,9 +1438,13 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         ...[...this.bindingOfFp.values()].filter((b) => b.scope === "owner").map((b) => b.fp),
       ]);
       others.delete(fp);
-      let prefix = fp.slice(0, 4);
-      while (prefix.length < fp.length && [...others].some((other) => other.startsWith(prefix))) prefix = fp.slice(0, prefix.length + 1);
-      name = prefix;
+      // A device can have many terminals. Start with the route suffix for a useful short name.
+      const short = (address: string) => address.split("/").at(-1)!;
+      let prefix = short(fp).slice(0, 4);
+      while (prefix.length < short(fp).length && [...others].some((other) => short(other).startsWith(prefix))) {
+        prefix = short(fp).slice(0, prefix.length + 1);
+      }
+      name = [...others].some((other) => short(other) === prefix) ? fp : prefix;
     }
     const created = await this.telegram.send(conversation(this.config.owner.chat), { method: "createForumTopic", name }) as Json;
     const conv = conversation(this.config.owner.chat, created.message_thread_id);

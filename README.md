@@ -2,11 +2,11 @@
 
 Unified multi-chat Telegram gateway for coding agents (`agy`, `pi`, `codex`, `claude`, plus custom presets) over [letmeknow](https://letmeknow.dev), `hc` (`herdr-core`), and `hc-lmk` / `lmk`.
 
-Every Telegram conversation `(chat_id, message_thread_id)` maps 1:1 to a `letmeknow` member fingerprint. Independently launched agents anywhere in your owner group talk through the same gateway as agent sessions spawned on demand via `hc-lmk` (attachable via `hc attach` / `hcm`, surviving bot restarts).
+Every Telegram conversation `(chat_id, message_thread_id)` maps 1:1 to a `letmeknow` terminal address. Independently launched agents anywhere in your owner group talk through the same gateway as agent sessions spawned on demand via `hc-lmk` (attachable via `hc attach` / `hcm`, surviving bot restarts).
 
 ## Setup
 
-Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.28+, and whichever agent harness(es) you use (`agy`, `pi`, `codex`, `claude`).
+Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.29+, and whichever agent harness(es) you use (`agy`, `pi`, `codex`, `claude`).
 
 `config.json` (in the state directory, mode `0600`):
 
@@ -15,7 +15,7 @@ Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.28+, and whichever a
   "token": "<BOT_TOKEN>",
   "cwd": "~",
   "lmk": {
-    "letmeknow": "npx -y @letmeknow/cli@0.28",
+    "letmeknow": "npx -y @letmeknow/cli@0.29",
     "owner": {
       "session": "<owner bridge fp>",
       "group": "<owner group id>",
@@ -39,6 +39,8 @@ Optional keys:
 
 - **Isolation:** `lmk.owner` serves the owner's chat and all independent agents in the owner group. `lmk.local` serves all other `allowed.json` chats (e.g. family/groups) in a separate machine-local `letmeknow` group so non-owner traffic never reaches other devices.
 - **`allowed.json`:** array of allowed user and chat IDs. Private chats of listed users are admitted; listed groups/channels are admitted only while a listed user is an admin. Unlisted senders are logged once per process as `telegram.access_request`.
+
+Use a separate absolute `--home` in the local endpoint's `letmeknow` command. The bridge passes it to `hc-lmk --lmk-home` and uses a retained route per owned topic. A bare device address identifies each bridge. Only enroll the intended devices in each room. Replies use the complete `device/route` address.
 
 ## Agent wire contract
 
