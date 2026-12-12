@@ -48,6 +48,7 @@ export type SpawnSpec = {
   join: string;
   readyFile: string;
   session?: string;
+  lmkHome?: string;
   deliver?: DeliverMode;
   env?: Record<string, string>;
   argv: string[];
@@ -137,6 +138,8 @@ export class Hc implements HcClient {
       "--ready-file", spec.readyFile,
       "--deliver", spec.deliver ?? "always",
     ];
+    base.push("--keep");
+    if (spec.lmkHome) base.push("--lmk-home", spec.lmkHome);
     if (spec.session) base.push("--session", spec.session);
     if (this.command !== "hc") base.push("--hc", this.command);
     for (const [k, v] of Object.entries(spec.labels)) base.push("--label", `${k}=${v}`);
