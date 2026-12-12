@@ -41,6 +41,8 @@ export type BridgeConfig = {
   deliver?: DeliverMode;
   botLabel: string;
   idleMs?: number;
+  idleCommand?: string[];
+  idleCommandDelayMs?: number;
   reapIntervalMs?: number;
   readyTimeoutMs?: number;
   sendRetryMs?: number;
@@ -441,6 +443,8 @@ export class Bridge {
   private resyncInFlight = false;
   private resyncQueued = false;
   private reapTimer?: NodeJS.Timeout;
+  private idleCommandTimer?: NodeJS.Timeout;
+  private readonly idleCandidates = new Set<string>();
 
   constructor(config: BridgeConfig, stateDir: string, telegram: Telegram, hc: HcClient) {
     this.config = config;
@@ -547,6 +551,8 @@ export class Bridge {
     this.started = false;
     this.abort.abort();
     if (this.reapTimer) clearInterval(this.reapTimer);
+    if (this.idleCommandTimer) clearTimeout(this.idleCommandTimer);
+    this.idleCandidates.clear();
     this.stopFallbackTypingPoll();
     for (const key of [...this.typingActive.keys()]) this.stopTyping(key);
     this.liveTerminals.clear();
@@ -819,7 +825,7 @@ export class Bridge {
   }
 
   private startTypingTracker(): void {
-    if (this.typingIntervalMs() <= 0 || this.abort.signal.aborted) return;
+    if ((!this.config.idleCommand && this.typingIntervalMs() <= 0) || this.abort.signal.aborted) return;
     if (this.hc.watchEvents) {
       try {
         this.hcEventsSub = this.hc.watchEvents(
@@ -889,7 +895,17 @@ export class Bridge {
         this.hcEventEpoch += 1;
         const existing = this.liveTerminals.get(event.address);
         if (existing) {
+          const wasWorking = extractStatusState(existing.status) === "working";
           existing.status = event.status;
+          if (!this.idleCandidate(existing)) this.idleCandidates.delete(event.address);
+          else if (wasWorking && this.config.idleCommand?.length) {
+            this.idleCandidates.add(event.address);
+            clearTimeout(this.idleCommandTimer);
+            this.idleCommandTimer = setTimeout(() => {
+              void this.runIdleCommand().catch(error => this.report(error));
+            }, this.config.idleCommandDelayMs ?? 2_000);
+            this.idleCommandTimer.unref();
+          }
           this.syncTypingForTerminal(event.address, existing.labels?.lmk);
         } else {
           this.liveTerminals.set(event.address, {
@@ -935,6 +951,27 @@ export class Bridge {
         void this.resyncWorkingTerminals();
         this.startFallbackTypingPoll();
         return;
+    }
+  }
+
+  private idleCandidate(term?: HcTerminal): boolean {
+    const status = extractStatusState(term?.status);
+    return term?.state === "live" && !term.parent && term.labels?.owner === "tg-bot3"
+      && term.labels.bot === this.config.botLabel && (status === "idle" || status === "done");
+  }
+
+  private async runIdleCommand(): Promise<void> {
+    const candidates = [...this.idleCandidates];
+    this.idleCandidates.clear();
+    const command = this.config.idleCommand;
+    if (!command?.length) return;
+    for (const address of candidates) {
+      const term = this.liveTerminals.get(address);
+      if (!this.idleCandidate(term) || !await this.hc.isReapable(address)) continue;
+      if (!this.started || this.liveTerminals.get(address) !== term || !this.idleCandidate(term)
+        || this.idleCandidates.has(address)) continue;
+      await run(command[0], command.slice(1), { cwd: this.config.cwd, timeout: 600_000, windowsHide: true });
+      return;
     }
   }
 
@@ -1375,7 +1412,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
           readyFile,
           session: savedFp,
           deliver: this.config.deliver ?? "always",
-          env: plan.env,
+          env: this.config.idleCommand?.length ? { ...plan.env, TG_BOT3_IDLE_COMMAND: "1" } : plan.env,
           argv: plan.argv,
         });
         const deadline = Date.now() + (this.config.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);

@@ -35,6 +35,7 @@ Optional keys:
 - `harnesses`: per-harness overrides or custom aliases `Record<string, { bin?: string; args?: string[]; preset?: string }>` (legacy `agy` binary override is also still accepted).
 - `hc` (default `"hc"`), `hcLmk` (default `"hc-lmk"`).
 - `deliver`: `hc-lmk` delivery mode (`"always"` default, or `"idle"`).
+- `idleCommand` (optional argv array) runs without a shell in `cwd` two seconds after bot-owned top-level sessions move from working to idle or done. Bursts coalesce. The bridge rechecks idle state, holds, monitors and children before running the command. New sessions receive `TG_BOT3_IDLE_COMMAND=1` so local completion hooks can skip duplicate work. Requires the event stream.
 - `idleMs` (default `3600000`, 1h).
 
 - **Isolation:** `lmk.owner` serves the owner's chat and all independent agents in the owner group. `lmk.local` serves all other `allowed.json` chats (e.g. family/groups) in a separate machine-local `letmeknow` group so non-owner traffic never reaches other devices.

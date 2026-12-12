@@ -19,6 +19,7 @@ type Config = {
   hcLmk?: string;
   deliver?: DeliverMode;
   idleMs?: number;
+  idleCommand?: string[];
   lmk: {
     letmeknow: string;
     owner: OwnerConfig;
@@ -45,6 +46,10 @@ if (!config.lmk?.owner?.session || !config.lmk?.owner?.group) {
 if (config.deliver !== undefined && config.deliver !== "always" && config.deliver !== "idle") {
   console.error(`config.json deliver must be "always" or "idle"`);
   process.exit(1);
+}
+if (config.idleCommand !== undefined && (!Array.isArray(config.idleCommand) || !config.idleCommand.length
+  || config.idleCommand.some(arg => typeof arg !== "string") || !config.idleCommand[0])) {
+  throw new Error("idleCommand must be a nonempty argv array");
 }
 const cwd = expand(config.cwd);
 mkdirSync(state("attachments"), { recursive: true });
@@ -84,6 +89,7 @@ bridge = new Bridge(
     deliver: config.deliver,
     botLabel: (path.basename(stateDir) === "bot" ? path.basename(path.dirname(stateDir)) : path.basename(stateDir)) || "default",
     idleMs: config.idleMs,
+    idleCommand: config.idleCommand,
   },
   stateDir,
   telegram,

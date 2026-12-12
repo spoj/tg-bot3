@@ -220,6 +220,7 @@ type SetupOptions = {
   agyBrainDir?: string;
   codexSessionsDir?: string;
   apiHook?: (method: string, params: any) => any;
+  idleCommand?: string[];
   typingDelayMs?: number;
   typingIntervalMs?: number;
   typingPostSendDelayMs?: number;
@@ -286,6 +287,8 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
       deliver: opts.deliver,
       botLabel: "test",
       idleMs: 1_000,
+      idleCommand: opts.idleCommand,
+      idleCommandDelayMs: 30,
       reapIntervalMs: 0,
       readyTimeoutMs: 5_000,
       sendRetryMs: opts.sendRetryMs,
@@ -1505,4 +1508,31 @@ test("reaped and resumed legacy topics sync hc where from timeline backfill, pre
   assert.equal(hc.spawns[2]!.spec.labels.where, "tg:Fallback Topic");
   await bridge.stop();
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("idle command coalesces owned completions and skips resumed, child, unrelated, monitored and initially idle terminals", async t => {
+  const labels = { owner: "tg-bot3", bot: "test" };
+  const { hc, read, wait } = setup(t, {
+    idleCommand: [process.execPath, "-e", 'require("node:fs").appendFileSync("idle.jsonl", "1\\n")'],
+    initialTerminals: ["a", "b", "child", "other", "busy"].map(address => ({
+      address, state: "live", status: { state: "idle" },
+      parent: address === "child" ? "a" : null,
+      labels: address === "other" ? { ...labels, bot: "another" } : labels,
+    })),
+  });
+  await sleep(1); // Deliver the initial snapshot before sending transitions.
+  for (const id of ["a", "b", "child", "other"]) hc.reapable.add(id);
+  for (const id of ["child", "other", "busy", "a"]) {
+    hc.setStatus(id, "working");
+    hc.setStatus(id, "idle");
+  }
+  hc.setStatus("a", "working");
+  await sleep(150);
+  assert.deepEqual(read("idle.jsonl"), []);
+  hc.setStatus("a", "done");
+  hc.setStatus("b", "working");
+  hc.setStatus("b", "idle");
+  await wait("idle.jsonl", 1);
+  await sleep(120);
+  assert.deepEqual(read("idle.jsonl"), [1]);
 });
