@@ -138,7 +138,7 @@ export class Hc implements HcClient {
       "--ready-file", spec.readyFile,
       "--deliver", spec.deliver ?? "always",
     ];
-    base.push("--keep");
+    base.push("--keep-route");
     if (spec.lmkHome) base.push("--lmk-home", spec.lmkHome);
     if (spec.session) base.push("--session", spec.session);
     if (this.command !== "hc") base.push("--hc", this.command);
