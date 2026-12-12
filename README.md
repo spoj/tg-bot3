@@ -23,6 +23,7 @@ Requires Node.js 24+, `hc`, `hc-lmk` + `lmk`, `letmeknow` 0.29+, and whichever a
       "user": 123456789
     },
     "local": {
+      "letmeknow": "npx -y @letmeknow/cli@0.29 --home /absolute/path/to/local-v18",
       "session": "<local-only bridge fp>",
       "group": "<local-only group id>"
     }
