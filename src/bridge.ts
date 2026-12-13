@@ -1623,7 +1623,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     return undefined;
   }
 
-  private async createOwnerTopic(fp: string): Promise<number> {
+  private async createOwnerTopic(fp: string): Promise<Binding> {
     const endpoint = this.endpoints.owner!;
     const { members } = await endpoint.call(["members", "--all"]);
     const memberList: Json[] = Array.isArray(members)
@@ -1649,7 +1649,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     const conv = conversation(this.config.owner.chat, created.message_thread_id);
     this.record({ bind: conv, fp, scope: "owner", group: endpoint.group, owned: false });
     this.noteTopicName(conv, name);
-    return created.message_thread_id;
+    return this.bindingOfFp.get(`owner:${fp}`)!;
   }
 
   private async sendWithHtmlFallback(target: Conversation, request: Json, raw: boolean): Promise<any> {
@@ -1709,6 +1709,25 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         ? { message_id: replyEntry.tg, allow_sending_without_reply: true }
         : undefined;
 
+      // A replacement belongs to the whole response, including later chunks and media.
+      let topic = binding;
+      let replaced = false;
+      const sendToTopic = async (send: (target: Conversation) => Promise<any>, override?: Conversation) => {
+        if (override) return { target: override, result: await send(override) };
+        topic ??= await this.createOwnerTopic(from);
+        try {
+          return { target: topic.conv, result: await send(topic.conv) };
+        } catch (error) {
+          if (scope !== "owner" || replaced || !(error instanceof Error) || !/message thread not found/.test(error.message)) throw error;
+          // A concurrent reset or rebind must win over this failed request.
+          if (topic.owned || this.bindingOfFp.get(`${scope}:${from}`) !== topic) throw error;
+          replaced = true;
+          this.record({ unbind: topic.conv });
+          topic = await this.createOwnerTopic(from);
+          return { target: topic.conv, result: await send(topic.conv) };
+        }
+      };
+
       if (content.startsWith("tg: ")) {
         const parsed = JSON.parse(content.slice(4)) as Json;
         if (typeof parsed?.method !== "string" || !/^[A-Za-z0-9_]+$/.test(parsed.method) || POLLING_METHODS.has(parsed.method)) {
@@ -1722,15 +1741,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         if (request.message_thread_id === null) delete request.message_thread_id;
         if (replyParams) request.reply_parameters ??= replyParams;
 
-        const target = explicitThread
+        const override = explicitThread
           ? conversation(allowedChat, typeof request.message_thread_id === "number" ? request.message_thread_id : undefined)
-          : (binding?.conv ?? conversation(this.config.owner.chat, await this.createOwnerTopic(from)));
-
-        const result: any = await this.telegram.send(target, request, { raw: true }).catch(async (error: Error) => {
-          if (explicitThread || scope !== "owner" || binding?.owned || !/message thread not found/.test(error.message)) throw error;
-          if (binding) this.record({ unbind: binding.conv });
-          return this.telegram.send(conversation(this.config.owner.chat, await this.createOwnerTopic(from)), request, { raw: true });
-        });
+          : undefined;
+        const { target, result } = await sendToTopic((conv) => this.telegram.send(conv, request, { raw: true }), override);
         if (clearsTelegramTyping(request.method)) this.noteOutboundTypingClear(target);
         if (request.method === "editForumTopic" && typeof request.name === "string" && target.message_thread_id !== undefined) {
           this.noteTopicName(target, request.name);
@@ -1759,17 +1773,11 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       }
 
       // Ordinary text / media send (HTML default with plain-text entity-parse fallback, silent on success).
-      const target = binding?.conv ?? conversation(this.config.owner.chat, await this.createOwnerTopic(from));
       const sendOrdinary = async (req: Json, raw = false) => {
         const withReply = replyParams ? { reply_parameters: replyParams, ...req } : req;
-        const sent = await this.sendWithHtmlFallback(target, withReply, raw).catch(async (error: Error) => {
-          if (scope !== "owner" || binding?.owned || !/message thread not found/.test(error.message)) throw error;
-          if (binding) this.record({ unbind: binding.conv });
-          const freshTarget = conversation(this.config.owner.chat, await this.createOwnerTopic(from));
-          return this.sendWithHtmlFallback(freshTarget, withReply, raw);
-        });
+        const { target, result } = await sendToTopic((conv) => this.sendWithHtmlFallback(conv, withReply, raw));
         this.noteOutboundTypingClear(target);
-        return sent;
+        return result;
       };
 
       const trimmed = content.trim();

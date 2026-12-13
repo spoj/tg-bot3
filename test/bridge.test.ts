@@ -1714,3 +1714,54 @@ test("typing resync skips complete lists, bounds compact lookups and stops on a 
   assert.equal(filtered, 8);
   assert.equal(bridge["liveTerminals"].size, 0);
 });
+
+test("a deleted independent topic is replaced once for every chunk, media and typing in the response", async (t) => {
+  const { bridge, attachment, requests, read } = setup(t, {
+    entries: [{ topic: 42, fp: REMOTE_FP }],
+    typingIntervalMs: 4500,
+    apiHook: (method, params) => {
+      if (method === "createForumTopic") return { ok: true, result: { message_thread_id: 43 } };
+      if (params.message_thread_id === 42) throw new Error("Bad Request: message thread not found");
+    },
+  });
+  await bridge["fromLmk"]("owner", {
+    type: "message", id: "long", from: REMOTE_FP, content: "x".repeat(8200), attachment: attachment("image.png", "bytes"),
+  });
+  assert.deepEqual(requests.map(([method, params]) => [method, params.message_thread_id]), [
+    ["sendMessage", 42], ["createForumTopic", undefined], ["sendMessage", 43],
+    ["sendMessage", 43], ["sendMessage", 43], ["sendPhoto", 43],
+  ]);
+  assert.equal(bridge["typingNextAt"].has(`${OWNER_CHAT}:43`), true);
+  assert.equal(read("lmk-state.jsonl").filter((r) => r.lmk === "long").length, 4);
+  assert.equal(read("owner-calls.jsonl").length, 0);
+});
+
+test("raw Telegram calls record the actual replacement topic and respect explicit, managed and local targets", async (t) => {
+  const { bridge, requests, read } = setup(t, {
+    entries: [
+      { topic: 42, fp: REMOTE_FP },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 51 }, fp: "managed", scope: "owner", owned: true },
+      { bind: { chat_id: DAISY_CHAT, message_thread_id: 52 }, fp: "independent", scope: "local", owned: false },
+    ],
+    apiHook: (method, params) => {
+      if (method === "createForumTopic") return { ok: true, result: { message_thread_id: 43 } };
+      if (params.message_thread_id !== 43) throw new Error("Bad Request: message thread not found");
+    },
+  });
+  const send = (scope: "owner" | "local", from: string, id: string, request: object) =>
+    bridge["fromLmk"](scope, { type: "message", id, from, content: "tg: " + JSON.stringify(request) });
+  await send("owner", REMOTE_FP, "name", { method: "editForumTopic", name: "New title" });
+  const text = { method: "sendMessage", text: "hi" };
+  await send("owner", REMOTE_FP, "explicit", { ...text, message_thread_id: 44 });
+  await send("owner", "managed", "managed", text);
+  await send("local", "independent", "local", text);
+  assert.deepEqual(requests.map(([method, params]) => [method, params.message_thread_id]), [
+    ["editForumTopic", 42], ["createForumTopic", undefined], ["editForumTopic", 43],
+    ["sendMessage", 44], ["sendMessage", 51], ["sendMessage", 52],
+  ]);
+  const state = read("lmk-state.jsonl");
+  assert.equal(state.find((e) => e.name === "New title").topicName.message_thread_id, 43);
+  assert.equal(state.filter((e) => e.unbind).length, 1);
+  assert.equal(JSON.parse(read("owner-calls.jsonl")[0]!.body).request, "name");
+  assert.match(read("local-calls.jsonl")[0]!.body, /message thread not found/);
+});
