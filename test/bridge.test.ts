@@ -1678,3 +1678,39 @@ test("aborting a launch while the receipt is pending cleans up the terminal", as
   await launch;
   assert.deepEqual(hc.killed, ["pending"]);
 });
+
+test("typing resync skips complete lists, bounds compact lookups and stops on a newer snapshot", async (t) => {
+  const { bridge, hc } = setup(t, {
+    entries: Array.from({ length: 23 }, (_, i) => ({
+      bind: { chat_id: OWNER_CHAT, message_thread_id: i + 1 }, fp: `indep_${i}`, scope: "owner", owned: false,
+    })),
+    typingIntervalMs: 4500,
+  });
+  await Promise.resolve(); // Initial event snapshot.
+  let filtered = 0, active = 0, peak = 0;
+  let stale = false;
+  const list = hc.listLive.bind(hc);
+  hc.listLive = async (labels) => {
+    if (labels) {
+      filtered++;
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      if (stale && active === 0) hc.emitEvent({ type: "snapshot", terminals: [] });
+    }
+    return list(labels);
+  };
+  await bridge["resyncWorkingTerminals"]();
+  hc.addTerminal({ address: "full", state: "live", labels: { lmk: "indep_1" } });
+  await bridge["resyncWorkingTerminals"]();
+  assert.equal(filtered, 0);
+  hc.addTerminal({ address: "compact", state: "live" });
+  await bridge["resyncWorkingTerminals"]();
+  assert.equal(filtered, 23);
+  assert.equal(peak, 8);
+  filtered = 0;
+  stale = true;
+  await bridge["resyncWorkingTerminals"]();
+  assert.equal(filtered, 8);
+  assert.equal(bridge["liveTerminals"].size, 0);
+});

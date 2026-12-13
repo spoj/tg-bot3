@@ -93,6 +93,7 @@ const DEFAULT_READY_TIMEOUT_MS = 90_000;
 const DEFAULT_TYPING_INTERVAL_MS = 4_500;
 const DEFAULT_TYPING_POST_SEND_MS = 2_000;
 const DEFAULT_TYPING_FALLBACK_POLL_MS = 1_000;
+const HC_LOOKUP_BATCH = 8;
 const HTML_TAG_RE = /<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?\/?>/g;
 const UNKNOWN_MEMBER_RE = /no member of .* has a fingerprint that begins /i;
 
@@ -1039,12 +1040,18 @@ export class Bridge {
                 labels,
               });
             }
+            // Only compact hc listings need a filtered lookup to recover labels.
+            // Bound child processes and stop if the event stream has caught up.
             const unownedFps = new Set<string>();
-            for (const binding of this.bindingOfConv.values()) {
-              if (!binding.owned) unownedFps.add(binding.fp);
+            if (live.some((term) => term.state === "live" && !term.labels)) {
+              for (const binding of this.bindingOfConv.values()) {
+                if (!binding.owned) unownedFps.add(binding.fp);
+              }
             }
-            if (unownedFps.size > 0) {
-              await Promise.all([...unownedFps].map(async (fp) => {
+            const pending = [...unownedFps];
+            for (let i = 0; i < pending.length; i += HC_LOOKUP_BATCH) {
+              if (this.abort.signal.aborted || this.hcEventEpoch !== epoch) break;
+              await Promise.all(pending.slice(i, i + HC_LOOKUP_BATCH).map(async (fp) => {
                 const matches = await this.hc.listLive!({ lmk: fp }, this.abort.signal);
                 for (const match of matches) {
                   if (match.state !== "live") continue;
