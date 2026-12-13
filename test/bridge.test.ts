@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -1649,4 +1649,32 @@ test("truncated replies recover the newest complete matching room and message fr
   assert.equal(requests.at(-1)?.[1].text, text);
   await bridge["fromLmk"]("owner", { ...event, id: "missing" }, log);
   assert.equal(requests.at(-1)?.[1].text, "short");
+});
+
+test("a delayed atomic receipt is still checked for the requested group", async (t) => {
+  const hc = new FakeHc();
+  const { bridge } = setup(t, { hc, harness: "pi" });
+  let receipt = "";
+  hc.spawn = async ({ readyFile }) => {
+    receipt = readyFile;
+    setImmediate(() => {
+      writeFileSync(readyFile + ".tmp", JSON.stringify({ fp: "dev/route", groups: ["wrong"] }));
+      renameSync(readyFile + ".tmp", readyFile);
+    });
+    return "delayed";
+  };
+  await assert.rejects(bridge["launchOrResume"]({ chat_id: OWNER_CHAT }, "owner"), /did not join group/);
+  assert.deepEqual(hc.killed, ["delayed"]);
+  assert.equal(existsSync(receipt), false);
+});
+
+test("aborting a launch while the receipt is pending cleans up the terminal", async (t) => {
+  const hc = new FakeHc();
+  const { bridge } = setup(t, { hc, harness: "pi" });
+  hc.spawn = async () => "pending";
+  const launch = assert.rejects(bridge["launchOrResume"]({ chat_id: OWNER_CHAT }, "owner"), { name: "AbortError" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await bridge.stop();
+  await launch;
+  assert.deepEqual(hc.killed, ["pending"]);
 });

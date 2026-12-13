@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, truncateSync, watch, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -314,6 +314,33 @@ function applyAttachRefs(request: Json, attachment?: { name: string; path: strin
     copy.media = Array.isArray(copy.media) ? copy.media.map(mapItem) : mapItem(copy.media);
   }
   return copy;
+}
+
+// hc-lmk atomically renames its receipt. Keep the polling interval as a
+// fallback on filesystems that drop notifications or cannot be watched.
+function waitForReceiptTick(file: string, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    let watcher: ReturnType<typeof watch> | undefined;
+    const timer = setTimeout(finish, 100);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      watcher?.close();
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }
+    signal.addEventListener("abort", finish, { once: true });
+    try {
+      watcher = watch(path.dirname(file), (_, name) => {
+        if ((!name || name === path.basename(file)) && existsSync(file)) finish();
+      });
+      watcher.on("error", () => watcher?.close());
+    } catch {
+      // The timer remains active.
+    }
+    if (existsSync(file)) finish(); // It may have arrived before watch() returned.
+  });
 }
 
 class LmkEndpoint {
@@ -1514,7 +1541,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
             const term = await this.hc.get(addr);
             if (!term || term.state !== "live") throw new Error(`hc terminal ${addr} exited before letmeknow became ready`);
           }
-          await sleep(100, undefined, { signal: this.abort.signal });
+          await waitForReceiptTick(readyFile, this.abort.signal);
         }
         throw new Error(`Timed out waiting for ${harness} ${addr} to join letmeknow group ${endpoint.group}`);
       } catch (error) {
