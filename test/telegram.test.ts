@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -145,6 +145,29 @@ test("attachments reject dot-traversal names and preserve original bytes across 
   assert.equal(readFileSync(records[1]!.attachments[0].path, "utf8"), "ORIGINAL");
   assert.equal(readFileSync(records[2]!.attachments[0].path, "utf8"), "REPLACEMENT");
   assert.match(records[3]!.attachments[0].failure, /no file_path/);
+});
+
+test("attachment writes finish before publication and write failures publish no path", async (t) => {
+  const { dir, timeline, telegram } = setup();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  telegram.bot.api.config.use(async () => ({ ok: true, result: { file_path: "documents/data.bin" } }) as any);
+  const bytes = Buffer.alloc(1024 * 1024 + 1, 0xab);
+  telegram.downloadFile = async () => bytes;
+  const document = { file_id: "d", file_unique_id: "u", file_name: "data.bin" };
+  const published: Buffer[] = [];
+  timeline.subscribe((record) => {
+    const target = record.attachments[0].path;
+    if (target) published.push(readFileSync(target));
+  });
+  await telegram.bot.handleUpdate({ update_id: 1, message: message(10, { document }) } as any);
+  assert.deepEqual(published, [bytes]);
+
+  mkdirSync(path.join(dir, "10", "2", "u", "data.bin"), { recursive: true });
+  await telegram.bot.handleUpdate({ update_id: 2, message: message(10, { message_id: 2, document }) } as any);
+  const records = timeline.read();
+  assert.deepEqual(records.map((r) => r.update_id), [1, 2]);
+  assert.equal(records[1]!.attachments[0].path, undefined);
+  assert.match(records[1]!.attachments[0].failure, /data\.bin/);
 });
 
 test("inline callbacks, bot-created topic chatter, media thumbnails/edits, album reactions, and explicit thread sends", async () => {

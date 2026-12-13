@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { globalAgent } from "node:https";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -58,8 +59,8 @@ async function download(telegram: Telegram, directory: string, message: Message)
       name,
     );
     const bytes = await telegram.downloadFile(info.file_path);
-    mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, bytes);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, bytes);
     return [{ path: target }];
   } catch (error) {
     return [{ failure: String(error) }];
