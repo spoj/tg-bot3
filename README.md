@@ -67,3 +67,9 @@ Agents send to the bridge's `letmeknow` session fingerprint using `lmk`:
 ```sh
 pnpm typecheck && pnpm test
 ```
+
+### Delivery and recovery
+
+A managed conversation can outlive a terminal address. After `/new`, a reply to an earlier managed message keeps its Telegram context and wakes only the replacement agent. In a shared owner chat only the configured owner can reset it. Independent agents retain their own reply destinations. When a deleted independent owner topic has to be replaced, the replacement receives all subsequent chunks and media for that response.
+
+LMK 0.29.2 and later support full message content and structured pre-send rejections. The bridge still understands older 0.29 listeners. A missing parent can be retried without that reference. An unreadable send or launch result is reported as a failure because the action may already have completed.
