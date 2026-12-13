@@ -28,6 +28,7 @@ export type TelegramOptions = {
   timeline: Timeline;
   allowedPath: string;
   attachmentsDir: string;
+  canReset: (target: Conversation, senderId: number) => boolean;
   onNew: (target: Conversation, harness?: string) => Promise<ResetResult | void> | ResetResult | void;
   pollConversation?: (id: string) => Conversation | undefined;
 };
@@ -113,8 +114,9 @@ export class Telegram {
     });
 
     bot.command("new", async (ctx, next) => {
-      if (!allowedSender(ctx) || !ctx.chat) return next();
+      if (!allowedSender(ctx) || !ctx.chat || !ctx.from) return next();
       const target = conversation(ctx.chat.id, ctx.msg?.is_topic_message ? ctx.msg.message_thread_id : undefined);
+      if (!options.canReset(target, ctx.from.id)) return next();
       const arg = typeof ctx.match === "string" ? ctx.match.trim() : "";
       const result = await onNew(target, arg || undefined);
       if (result && !result.ok) {

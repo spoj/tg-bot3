@@ -18,6 +18,7 @@ function setup(onNewImpl?: (target: any, harness?: string) => any) {
     timeline,
     allowedPath: path.join(dir, "allowed.json"),
     attachmentsDir: dir,
+    canReset: () => true,
     onNew: (target, harness) => {
       resets.push({ target, harness });
       return onNewImpl?.(target, harness);

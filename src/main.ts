@@ -75,6 +75,7 @@ const telegram = new Telegram({
   timeline,
   allowedPath: state("allowed.json"),
   attachmentsDir: state("attachments"),
+  canReset: (target, actor) => bridge.acceptsSender(target, actor, true),
   onNew: (target, harness) => bridge.resetConversation(target, harness),
   pollConversation: (id) => bridge.pollConversation(id),
 });

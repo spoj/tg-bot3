@@ -455,6 +455,10 @@ export class Bridge {
     return this.harnesses.names();
   }
 
+  acceptsSender(conv: Conversation, senderId: number | undefined, allowed: boolean): boolean {
+    return conv.chat_id === this.config.owner.chat ? senderId === this.config.owner.user : allowed;
+  }
+
   handleRecord(record: TimelineRecord): void {
     if (!record.type.startsWith("telegram.") || record.type === "telegram.sent" || record.type === "telegram.access_request") return;
     if (!record.conversation || !record.payload) return;
@@ -481,8 +485,7 @@ export class Bridge {
     }
 
     const senderId = (kind === "poll_answer" || kind === "message_reaction" ? body.user : body.from)?.id;
-    if (scope === "owner" && senderId !== this.config.owner.user) return;
-    if (scope === "local" && !record.meta?.allowed_sender) return;
+    if (!this.acceptsSender(conv, senderId, Boolean(record.meta?.allowed_sender))) return;
 
     const key = conversationKey(conv);
     const existing = this.bindingOfConv.get(key);

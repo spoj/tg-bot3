@@ -212,6 +212,7 @@ class FakeHc implements HcClient {
 }
 
 type SetupOptions = {
+  ownerChat?: number;
   dir?: string;
   entries?: object[];
   agentsMd?: string;
@@ -257,6 +258,7 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
     timeline,
     allowedPath: state("allowed.json"),
     attachmentsDir: state("attachments"),
+    canReset: (target, actor) => bridge.acceptsSender(target, actor, true),
     onNew: (target, harness) => bridge.resetConversation(target, harness),
     pollConversation: (id) => bridge.pollConversation(id),
   });
@@ -281,7 +283,7 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
   bridge = new Bridge(
     {
       letmeknow: `"${path.join(import.meta.dirname, "fake-letmeknow.mjs")}" --home "${dir}"`,
-      owner: { session: "owner", group: "G_OWNER", chat: OWNER_CHAT, user: OWNER_USER },
+      owner: { session: "owner", group: "G_OWNER", chat: opts.ownerChat ?? OWNER_CHAT, user: OWNER_USER },
       local: { session: "local", group: "G_LOCAL" },
       cwd: dir,
       harness: opts.harness,
@@ -1841,4 +1843,19 @@ test("replaying binding changes only rebuilds state", (t) => {
   assert.equal(sync.mock.callCount() + stop.mock.callCount(), 0);
   bridge["record"]({ unbind: conv });
   assert.equal(stop.mock.callCount(), 1);
+});
+
+test("a shared owner chat accepts resets only from the owner", async (t) => {
+  const conv = { chat_id: GROUP_CHAT, message_thread_id: 8 };
+  const { telegram, hc } = setup(t, { ownerChat: GROUP_CHAT, entries: [
+    { bind: conv, scope: "owner", fp: "agent", hc: "t1", owned: true },
+  ] });
+  const reset = (actor: number) => telegram.bot.handleUpdate({ update_id: actor, message: {
+    message_id: actor, date: 0, chat: chat(GROUP_CHAT), from: user(actor), is_topic_message: true,
+    message_thread_id: 8, text: "/new", entities: [{ type: "bot_command", offset: 0, length: 4 }],
+  } } as any);
+  await reset(DAISY_CHAT);
+  assert.deepEqual(hc.killed, []);
+  await reset(OWNER_USER);
+  assert.deepEqual(hc.killed, ["t1"]);
 });
