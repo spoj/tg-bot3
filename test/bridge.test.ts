@@ -759,6 +759,7 @@ test("originFp rebind edge case: replies to older messages in owned topics route
   const callsAfterOldReply = await wait("owner-calls.jsonl", 3);
   assert.ok(callsAfterOldReply[2].args.includes("owned_fp_2"));
   assert.equal(callsAfterOldReply[2].args.includes("owned_fp_1"), false);
+  assert.equal(callsAfterOldReply[2].args.includes("--reply-to"), false);
 
   // 4. /new codex unbinds topic 50 -> replying to old message_id 50 (dead owned_fp_1) launches fresh codex (owned_fp_3), NEVER dead owned_fp_1!
   await telegram.bot.handleUpdate({
@@ -782,6 +783,8 @@ test("originFp rebind edge case: replies to older messages in owned topics route
   assert.equal(hc.spawns[2]!.spec.argv[0], "codex");
   assert.ok(callsAfterNewReply[3].args.includes("owned_fp_3"));
   assert.equal(callsAfterNewReply[3].args.includes("owned_fp_1"), false);
+  assert.equal(callsAfterNewReply[3].args.includes("--reply-to"), false);
+  assert.equal(JSON.parse(callsAfterNewReply[3].body).message.reply_to_message.message_id, 50);
 
   // 5. Replying to an unowned remote agent's message (tg 900, fp REMOTE_FP) inside topic 50 STILL routes to REMOTE_FP!
   await telegram.bot.handleUpdate({
@@ -799,6 +802,7 @@ test("originFp rebind edge case: replies to older messages in owned topics route
   } as any);
   const callsAfterRemoteReply = await wait("owner-calls.jsonl", 5);
   assert.ok(callsAfterRemoteReply[4].args.includes(REMOTE_FP));
+  assert.deepEqual(callsAfterRemoteReply[4].args.slice(0, 2), ["--reply-to", "remote-lmk-900"]);
 });
 
 test("expired savedFp receipt error retries once without --session while keeping harness and resumeId", async (t) => {
@@ -1764,4 +1768,63 @@ test("raw Telegram calls record the actual replacement topic and respect explici
   assert.equal(state.filter((e) => e.unbind).length, 1);
   assert.equal(JSON.parse(read("owner-calls.jsonl")[0]!.body).request, "name");
   assert.match(read("local-calls.jsonl")[0]!.body, /message thread not found/);
+});
+
+test("pending replies after restart only wake the current retained route, preserving valid parents", async (t) => {
+  const conv = { chat_id: OWNER_CHAT, message_thread_id: 47 };
+  const old = "1234567890abcdef/aaaaaaaaaaaaaaaa", current = "1234567890abcdef/bbbbbbbbbbbbbbbb";
+  const pending = (seq: number, originFp: string) => ({
+    pending: {
+      seq, conv, scope: "owner", said: true, written: true, originFp, originLmk: String(seq),
+      payload: JSON.stringify({ message: { reply_to_message: { message_id: seq } } }),
+    },
+  });
+  const { wait } = setup(t, {
+    entries: [
+      { bind: conv, scope: "owner", fp: old, owned: true }, { unbind: conv },
+      { bind: conv, scope: "owner", fp: current, owned: true, hc: "active" },
+      pending(1, old), pending(2, current),
+    ],
+    initialTerminals: [{ address: "active", state: "live" }],
+  });
+  const calls = await wait("owner-calls.jsonl", 2);
+  // LMK wakes both --to and the author of --reply-to, including a parked author on this same device.
+  assert.deepEqual(calls[0].args, ["--to", current, "--group", "G_OWNER", "-"]);
+  assert.equal(JSON.parse(calls[0].body).message.reply_to_message.message_id, 1);
+  assert.deepEqual(calls[1].args, ["--reply-to", "2", "--to", current, "--group", "G_OWNER", "-"]);
+});
+
+test("only definitive LMK rejections allow another send, and only an invalid parent loses its reply", async (t) => {
+  const { bridge } = setup(t);
+  const endpoint = bridge["endpoints"].owner!;
+  const delivery = { to: REMOTE_FP, replyTo: "abc", file: "photo.png", payload: "body" };
+  const original = ["send", "--reply-to", "abc", "--to", REMOTE_FP, "--attach", "photo.png"];
+  const fallback = ["send", "--to", REMOTE_FP, "--attach", "photo.png"];
+  const attempts: string[][] = [];
+  let failure: Error;
+  endpoint.call = async (args, text) => {
+    attempts.push(args);
+    assert.equal(text, delivery.payload);
+    if (attempts.length === 1) throw failure;
+    return { id: "sent" };
+  };
+  for (const stderr of [
+    "letmeknow: no message has an id that begins abc\n",
+    JSON.stringify({ code: "invalid_reply_reference", error: "unavailable parent" }),
+    JSON.stringify({ code: "unknown_member", error: "catching up" }),
+  ]) {
+    attempts.length = 0;
+    failure = Object.assign(new Error("CLI rejection"), { stderr });
+    await endpoint.deliver(delivery);
+    assert.deepEqual(attempts, [original, stderr.includes("unknown_member") ? original : fallback]);
+  }
+  for (failure of [
+    new Error("could not read subprocess result"),
+    new Error("no member of G_OWNER has a fingerprint that begins abc"),
+    Object.assign(new Error("CLI failed"), { stderr: "letmeknow: session process closed the connection" }),
+  ]) {
+    attempts.length = 0;
+    await assert.rejects(endpoint.deliver(delivery), failure);
+    assert.deepEqual(attempts, [original]);
+  }
 });

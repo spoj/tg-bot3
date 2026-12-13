@@ -25,6 +25,7 @@ import {
   type HcWatchEvent,
 } from "./hc.ts";
 import { newestLines } from "./jsonl.ts";
+import { lmkErrorCode } from "./lmk-error.ts";
 import { MEDIA_FIELDS, type ResetResult, type Telegram } from "./telegram.ts";
 import { conversation, conversationKey, type Conversation, type TimelineRecord } from "./timeline.ts";
 
@@ -85,6 +86,20 @@ type PendingItem = {
   payload: string;
 };
 
+type Delivery = { to?: string; replyTo?: string; file?: string; payload: string };
+
+function deliveryFor(item: PendingItem, targetAddress: string): Delivery {
+  // LMK also wakes the parent author. A redirected Telegram reply keeps its
+  // original context in the payload, but must not wake the retired address.
+  const redirected = item.originFp && item.originFp !== targetAddress;
+  return {
+    to: item.said ? targetAddress : undefined,
+    replyTo: item.said && !redirected ? item.originLmk : undefined,
+    file: item.file,
+    payload: item.payload,
+  };
+}
+
 const run = promisify(execFile);
 const POLLING_METHODS = new Set(["getUpdates", "setWebhook", "deleteWebhook", "logOut", "close"]);
 const DEFAULT_IDLE_MS = 60 * 60_000;
@@ -95,7 +110,6 @@ const DEFAULT_TYPING_POST_SEND_MS = 2_000;
 const DEFAULT_TYPING_FALLBACK_POLL_MS = 1_000;
 const HC_LOOKUP_BATCH = 8;
 const HTML_TAG_RE = /<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?\/?>/g;
-const UNKNOWN_MEMBER_RE = /no member of .* has a fingerprint that begins /i;
 
 function joinedGroupsFromHcArgv(argv?: string[]): string[] | undefined {
   if (!argv || argv.length < 2) return undefined;
@@ -433,6 +447,29 @@ class LmkEndpoint {
     const timer = setTimeout(() => kill("SIGKILL"), 2_000);
     await this.closed;
     clearTimeout(timer);
+  }
+
+  async deliver({ to, replyTo, file, payload }: Delivery, retryMs = 15_000): Promise<Json> {
+    const deadline = Date.now() + retryMs;
+    let delayMs = Math.min(200, Math.max(10, retryMs));
+    for (;;) {
+      const args = ["send"];
+      if (replyTo) args.push("--reply-to", replyTo);
+      if (to) args.push("--to", to);
+      if (file) args.push("--attach", file);
+      try {
+        return await this.call(args, payload);
+      } catch (error) {
+        const code = lmkErrorCode(error);
+        if (code === "invalid_reply_reference" && replyTo && to) {
+          replyTo = undefined;
+          continue;
+        }
+        if (code !== "unknown_member" || !to || Date.now() >= deadline) throw error;
+        await sleep(delayMs, undefined, { signal: this.abort.signal });
+        delayMs = Math.min(delayMs * 2, 1_500);
+      }
+    }
   }
 
   async call(args: string[], text?: string): Promise<Json> {
@@ -775,40 +812,12 @@ export class Bridge {
     if (!endpoint) return;
     try {
       let fp = await this.resolveRecipient(item.conv, item.scope, item.originFp);
-      const attach = item.file ? ["--attach", item.file] : [];
-      const sendWithJoinRetry = async (args: string[]): Promise<Json> => {
-        const deadline = Date.now() + (this.config.sendRetryMs ?? 15_000);
-        let delayMs = Math.min(200, Math.max(10, this.config.sendRetryMs ?? 200));
-        while (true) {
-          try {
-            return await endpoint.call(args, item.payload);
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
-            if (!UNKNOWN_MEMBER_RE.test(msg) || Date.now() >= deadline) {
-              throw error;
-            }
-            await sleep(delayMs, undefined, { signal: this.abort.signal });
-            delayMs = Math.min(delayMs * 2, 1_500);
-          }
-        }
-      };
-      const sendTo = async (targetFp: string, allowReplyTo: boolean): Promise<Json> => {
-        const addr = item.said ? [...(allowReplyTo && item.originLmk ? ["--reply-to", item.originLmk] : []), "--to", targetFp] : [];
-        try {
-          return await sendWithJoinRetry(["send", ...addr, ...attach]);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          if (!item.said || !allowReplyTo || !item.originLmk || UNKNOWN_MEMBER_RE.test(msg)) throw error;
-          return await sendWithJoinRetry(["send", "--to", targetFp, ...attach]);
-        }
-      };
       let result: Json;
       try {
-        result = await sendTo(fp, true);
+        result = await endpoint.deliver(deliveryFor(item, fp), this.config.sendRetryMs);
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
         const current = this.bindingOfConv.get(conversationKey(item.conv));
-        if (!item.said || !UNKNOWN_MEMBER_RE.test(msg) || !current?.owned || current.fp !== fp || !current.hc) {
+        if (!item.said || lmkErrorCode(error) !== "unknown_member" || !current?.owned || current.fp !== fp || !current.hc) {
           throw error;
         }
         const alive = await this.hc.get(current.hc);
@@ -830,7 +839,7 @@ export class Bridge {
           harness: current.harness,
           resumeId: current.resumeId,
         });
-        result = await sendTo(fp, false);
+        result = await endpoint.deliver(deliveryFor(item, fp), this.config.sendRetryMs);
       }
       const binding = this.bindingOfConv.get(conversationKey(item.conv)) ?? this.bindingOfFp.get(`${item.scope}:${fp}`);
       if (binding) binding.lastActiveMs = Date.now();
