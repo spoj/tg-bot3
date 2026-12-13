@@ -43,14 +43,21 @@ export const nameCodexThread: CodexThreadNamer = async ({ bin, cwd, name, thread
       capabilities: { experimentalApi: true },
     });
     send({ method: "initialized" });
+    let initialEffort: string | null | undefined;
     if (!threadId) {
       const result = await rpc("thread/start", { cwd, ephemeral: false });
       threadId = result.thread?.id;
+      initialEffort = result.reasoningEffort;
     }
     if (!threadId || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(threadId)) {
       throw new Error("Invalid Codex thread ID");
     }
     await rpc("thread/name/set", { threadId, name });
+    // Naming an empty thread can persist a null effort. Save the resolved
+    // value before the first TUI resume without changing existing threads.
+    if (initialEffort) {
+      await rpc("thread/settings/update", { threadId, effort: initialEffort });
+    }
     child.stdin.end();
     if (await closed !== 0) throw new Error("Codex app-server exited abnormally");
     return threadId;
