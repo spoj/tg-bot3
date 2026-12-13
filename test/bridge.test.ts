@@ -1829,3 +1829,16 @@ test("only definitive LMK rejections allow another send, and only an invalid par
     assert.deepEqual(attempts, [original]);
   }
 });
+
+test("replaying binding changes only rebuilds state", (t) => {
+  const { bridge } = setup(t);
+  const sync = t.mock.method(bridge as any, "syncTypingForConv");
+  const stop = t.mock.method(bridge as any, "stopTyping");
+  const conv = { chat_id: OWNER_CHAT, message_thread_id: 901 };
+  const bind = { bind: conv, scope: "owner", fp: "agent", hc: "t1", owned: true };
+  for (const entry of [bind, { reaped: conv }, { unbind: conv }, bind]) bridge["apply"](entry);
+  assert.equal(bridge["bindingOfFp"].get("owner:agent")?.hc, "t1");
+  assert.equal(sync.mock.callCount() + stop.mock.callCount(), 0);
+  bridge["record"]({ unbind: conv });
+  assert.equal(stop.mock.callCount(), 1);
+});

@@ -649,7 +649,7 @@ export class Bridge {
       if (item.written && item.tgMessageId && result.id) {
         this.record({ chat: item.conv.chat_id, tg: item.tgMessageId, lmk: result.id, scope: item.scope });
       }
-      this.record({ delivered: item.seq });
+      this.finishPending(item.seq);
       if (item.said && binding) {
         const key = conversationKey(binding.conv);
         if (!this.typingActive.has(key)) this.typingNextAt.delete(key);
@@ -659,7 +659,7 @@ export class Bridge {
       }
     } catch (error) {
       this.report(error);
-      this.record({ delivered: item.seq, error: (error as Error).message });
+      this.finishPending(item.seq, error);
       if (!item.said) return;
       await this.telegram.send(item.conv, {
         method: "sendMessage",
@@ -1559,9 +1559,22 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     if (!this.abort.signal.aborted) console.error("tg-bot3 bridge error:", (error as Error).message ?? error);
   }
 
+  private finishPending(seq: number, error?: unknown): void {
+    // Legacy journal key. This closes a local attempt, including failures.
+    this.record({ delivered: seq, ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }) });
+  }
+
   private record(entry: Json): void {
     appendFileSync(this.statePath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
     this.apply(entry);
+    // Only live transitions schedule effects. Replaying history never talks to hc or Telegram.
+    if ("unbind" in entry) {
+      const key = conversationKey(entry.unbind);
+      this.stopTyping(key);
+      this.typingNextAt.delete(key);
+    } else if ("bind" in entry || "reaped" in entry) {
+      this.syncTypingForConv(conversationKey(entry.bind ?? entry.reaped));
+    }
   }
 
   private apply(entry: Json): void {
@@ -1575,8 +1588,6 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     }
     if ("unbind" in entry) {
       const key = conversationKey(entry.unbind);
-      this.stopTyping(key);
-      this.typingNextAt.delete(key);
       const prev = this.bindingOfConv.get(key);
       if (prev) {
         this.bindingOfConv.delete(key);
@@ -1589,7 +1600,6 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       const key = conversationKey(entry.reaped);
       const prev = this.bindingOfConv.get(key);
       if (prev && (!entry.hc || prev.hc === entry.hc)) prev.hc = undefined;
-      this.syncTypingForConv(key);
       return;
     }
     if ("topicName" in entry) {
@@ -1655,7 +1665,6 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         this.ownedConvByFp.set(`${scope}:${entry.fp}`, conv);
         this.pendingHarness.delete(key);
       }
-      this.syncTypingForConv(key);
       return;
     }
     // Legacy entries from pre-unification lmk-state.jsonl:
