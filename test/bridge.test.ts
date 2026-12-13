@@ -17,6 +17,7 @@ import type {
   HcWatchOptions,
   SpawnSpec,
 } from "../src/hc.ts";
+import { completeEvent } from "../src/lmk.ts";
 import { Telegram } from "../src/telegram.ts";
 import { Timeline } from "../src/timeline.ts";
 
@@ -1649,9 +1650,9 @@ test("truncated replies recover the newest complete matching room and message fr
     row("older"), row(text), row("wrong room", "other"), "malformed mid",
     JSON.stringify({ type: "intro", id: event.id, content: "x".repeat(150000) }), row("partial"),
   ].join("\n"));
-  await bridge["fromLmk"]("owner", event, log);
+  await bridge["fromLmk"]("owner", completeEvent(event, log));
   assert.equal(requests.at(-1)?.[1].text, text);
-  await bridge["fromLmk"]("owner", { ...event, id: "missing" }, log);
+  await bridge["fromLmk"]("owner", completeEvent({ ...event, id: "missing" }, log));
   assert.equal(requests.at(-1)?.[1].text, "short");
 });
 
