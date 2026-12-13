@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, truncateSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,7 +17,9 @@ import {
   type HarnessConfigMap,
 } from "./harnesses.ts";
 import {
+  conflictingGroup,
   extractStatusState,
+  startHcTerminal,
   type DeliverMode,
   type HcClient,
   type HcEventSubscription,
@@ -104,26 +106,11 @@ const run = promisify(execFile);
 const POLLING_METHODS = new Set(["getUpdates", "setWebhook", "deleteWebhook", "logOut", "close"]);
 const DEFAULT_IDLE_MS = 60 * 60_000;
 const DEFAULT_REAP_INTERVAL_MS = 5 * 60_000;
-const DEFAULT_READY_TIMEOUT_MS = 90_000;
 const DEFAULT_TYPING_INTERVAL_MS = 4_500;
 const DEFAULT_TYPING_POST_SEND_MS = 2_000;
 const DEFAULT_TYPING_FALLBACK_POLL_MS = 1_000;
 const HC_LOOKUP_BATCH = 8;
 const HTML_TAG_RE = /<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?\/?>/g;
-
-function joinedGroupsFromHcArgv(argv?: string[]): string[] | undefined {
-  if (!argv || argv.length < 2) return undefined;
-  const encoded = argv[1];
-  if (typeof encoded !== "string" || !encoded.startsWith("v1:")) return undefined;
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded.slice(3), "base64url").toString("utf8")) as { join?: unknown };
-    if (!Array.isArray(parsed?.join)) return undefined;
-    const groups = parsed.join.filter((g): g is string => typeof g === "string" && g.length > 0);
-    return groups.length ? groups : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 type TypingEntry = {
   conv: Conversation;
@@ -331,33 +318,6 @@ function applyAttachRefs(request: Json, attachment?: { name: string; path: strin
   return copy;
 }
 
-// hc-lmk atomically renames its receipt. Keep the polling interval as a
-// fallback on filesystems that drop notifications or cannot be watched.
-function waitForReceiptTick(file: string, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    let watcher: ReturnType<typeof watch> | undefined;
-    const timer = setTimeout(finish, 100);
-    function finish() {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      watcher?.close();
-      if (signal.aborted) reject(signal.reason);
-      else resolve();
-    }
-    signal.addEventListener("abort", finish, { once: true });
-    try {
-      watcher = watch(path.dirname(file), (_, name) => {
-        if ((!name || name === path.basename(file)) && existsSync(file)) finish();
-      });
-      watcher.on("error", () => watcher?.close());
-    } catch {
-      // The timer remains active.
-    }
-    if (existsSync(file)) finish(); // It may have arrived before watch() returned.
-  });
-}
-
 class LmkEndpoint {
   readonly scope: Scope;
   readonly session: string;
@@ -489,7 +449,6 @@ export class Bridge {
   private readonly config: BridgeConfig;
   private readonly stateDir: string;
   private readonly statePath: string;
-  private readonly readyDir: string;
   private readonly promptsDir: string;
   private readonly harnesses: HarnessRegistry;
   private readonly defaultHarness: string;
@@ -524,7 +483,6 @@ export class Bridge {
     this.config = config;
     this.stateDir = stateDir;
     this.statePath = path.join(stateDir, "lmk-state.jsonl");
-    this.readyDir = path.join(stateDir, "ready");
     this.promptsDir = path.join(stateDir, "prompts");
     this.harnesses = new HarnessRegistry({ harnesses: config.harnesses, legacyAgy: config.agy });
     const defaultHarness = this.harnesses.resolveName(config.harness ?? "agy");
@@ -1329,25 +1287,16 @@ export class Bridge {
     }
   }
 
-  private isGroupMismatch(binding: Binding, expectedGroup: string, alive?: HcTerminal | null): boolean {
-    if (binding.group && binding.group !== expectedGroup) return true;
-    if (alive?.labels?.group && alive.labels.group !== expectedGroup) return true;
-    const joined = joinedGroupsFromHcArgv(alive?.argv);
-    if (joined && !joined.includes(expectedGroup)) return true;
-    return false;
-  }
-
   private async ensureOwnedAlive(binding: Binding): Promise<string> {
     const endpoint = this.endpoints[binding.scope]!;
     const alive = binding.hc ? await this.hc.get(binding.hc) : null;
-    const mismatch = this.isGroupMismatch(binding, endpoint.group, alive);
+    const mismatch = conflictingGroup(endpoint.group, binding.group, alive);
     if (alive?.state === "live") {
       if (!mismatch) return binding.fp;
       const addr = binding.hc!;
       if (!(await this.hc.isReapable(addr))) {
-        const prevGroup = binding.group ?? alive.labels?.group ?? joinedGroupsFromHcArgv(alive.argv)?.[0];
         throw new Error(
-          `Session ${addr} is still active on previous letmeknow group${prevGroup ? ` (${prevGroup})` : ""}; wait for it to finish or run /new to restart on ${endpoint.group}.`,
+          `Session ${addr} is still active on previous letmeknow group (${mismatch}); wait for it to finish or run /new to restart on ${endpoint.group}.`,
         );
       }
       this.maybeDiscoverResumeId(binding);
@@ -1388,7 +1337,7 @@ export class Bridge {
           return this.ensureOwnedAlive(byFp);
         }
         const alive = byFp.hc ? await this.hc.get(byFp.hc) : null;
-        if (alive?.state === "live" && !this.isGroupMismatch(byFp, endpoint.group, alive)) return byFp.fp;
+        if (alive?.state === "live" && !conflictingGroup(endpoint.group, byFp.group, alive)) return byFp.fp;
         return this.resolveConversationRecipient(conv, scope);
       }
       const historicalOwnedConv = this.ownedConvByFp.get(fpKey);
@@ -1400,7 +1349,7 @@ export class Bridge {
         if (current) {
           if (!current.owned) return current.fp;
           const alive = current.hc ? await this.hc.get(current.hc) : null;
-          if (alive?.state === "live" && !this.isGroupMismatch(current, endpoint.group, alive)) return current.fp;
+          if (alive?.state === "live" && !conflictingGroup(endpoint.group, current.group, alive)) return current.fp;
         }
         return this.resolveConversationRecipient(conv, scope);
       }
@@ -1465,127 +1414,68 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       }
     }
 
-    let spawnedWhere = "";
-    const launchAttempt = async (savedFp?: string): Promise<{ fp: string; addr: string; resumeId?: string; launchId?: string; launchedAtMs?: number }> => {
-      mkdirSync(this.readyDir, { recursive: true, mode: 0o700 });
-      const launchId = randomUUID();
-      const launchedAtMs = Date.now();
-      const readyFile = path.join(this.readyDir, `${launchId}.json`);
-      const agentsMd = path.join(this.stateDir, "AGENTS.md");
-      const hasAgentsMd = existsSync(agentsMd);
-      const prompt = hasAgentsMd
-        ? `${this.runtimePrompt(conv, scope, launchId)}\n${readFileSync(agentsMd, "utf8")}`
-        : this.runtimePrompt(conv, scope, launchId);
-      const promptFile = this.writePromptFile(conv, prompt);
-      const plan = this.harnesses.buildLaunch(harness, {
-        convKey: key,
-        promptText: prompt,
-        promptFile,
-        agentsMdPath: hasAgentsMd ? agentsMd : undefined,
-        bridgeSession: endpoint.session,
-        resumeId: preparedId,
-        launchId,
-      });
-      const hcName = `tg-${String(conv.chat_id).replace("-", "g")}-${conv.message_thread_id ?? 0}`;
-      const topicAtLaunch = this.topicNameOfConv.get(key);
-      const whereAtLaunch = topicAtLaunch ? formatWhereLabel(topicAtLaunch) : "";
-      spawnedWhere = whereAtLaunch;
-      let addr: string | undefined;
-      try {
-        addr = await this.hc.spawn({
-          name: hcName,
-          cwd: this.config.cwd,
-          labels: {
-            owner: "tg-bot3",
-            bot: this.config.botLabel,
-            conv: key,
-            scope,
-            harness,
-            group: endpoint.group,
-            ...(whereAtLaunch ? { where: whereAtLaunch } : {}),
-          },
-          join: endpoint.group,
-          lmkHome: endpoint.home,
-          readyFile,
-          session: savedFp,
-          deliver: this.config.deliver ?? "always",
-          env: this.config.idleCommand?.length ? { ...plan.env, TG_BOT3_IDLE_COMMAND: "1" } : plan.env,
-          argv: plan.argv,
+    const launchId = randomUUID();
+    const launchedAtMs = Date.now();
+    const agentsMd = path.join(this.stateDir, "AGENTS.md");
+    const hasAgentsMd = existsSync(agentsMd);
+    const prompt = hasAgentsMd
+      ? `${this.runtimePrompt(conv, scope, launchId)}\n${readFileSync(agentsMd, "utf8")}`
+      : this.runtimePrompt(conv, scope, launchId);
+    const promptFile = this.writePromptFile(conv, prompt);
+    const plan = this.harnesses.buildLaunch(harness, {
+      convKey: key,
+      promptText: prompt,
+      promptFile,
+      agentsMdPath: hasAgentsMd ? agentsMd : undefined,
+      bridgeSession: endpoint.session,
+      resumeId: preparedId,
+      launchId,
+    });
+    const hcName = `tg-${String(conv.chat_id).replace("-", "g")}-${conv.message_thread_id ?? 0}`;
+    const topicAtLaunch = this.topicNameOfConv.get(key);
+    const whereAtLaunch = topicAtLaunch ? formatWhereLabel(topicAtLaunch) : "";
+    const { addr, fp } = await startHcTerminal(this.hc, {
+      name: hcName,
+      cwd: this.config.cwd,
+      labels: {
+        owner: "tg-bot3",
+        bot: this.config.botLabel,
+        conv: key,
+        scope,
+        harness,
+        group: endpoint.group,
+        ...(whereAtLaunch ? { where: whereAtLaunch } : {}),
+      },
+      join: endpoint.group,
+      lmkHome: endpoint.home,
+      session: opts.savedFp,
+      deliver: this.config.deliver ?? "always",
+      env: this.config.idleCommand?.length ? { ...plan.env, TG_BOT3_IDLE_COMMAND: "1" } : plan.env,
+      argv: plan.argv,
+    }, { stateDir: this.stateDir, signal: this.abort.signal, readyTimeoutMs: this.config.readyTimeoutMs });
+    let resumeId = plan.resumeId;
+    if (!resumeId && plan.discoverResumeId) {
+      const basePreset = this.harnesses.basePreset(harness);
+      if (basePreset) {
+        resumeId = discoverResumeId({
+          preset: basePreset,
+          launchId,
+          launchedAtMs,
+          agyBrainDir: this.config.agyBrainDir,
+          codexSessionsDir: this.config.codexSessionsDir,
         });
-        const deadline = Date.now() + (this.config.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
-        let checks = 0;
-        while (Date.now() < deadline) {
-          this.abort.signal.throwIfAborted();
-          if (existsSync(readyFile)) {
-            const receipt = JSON.parse(readFileSync(readyFile, "utf8")) as {
-              fp?: string;
-              groups?: string[];
-              warnings?: string[];
-              error?: string;
-            };
-            if (receipt.error) {
-              const err = new Error(`${harness} letmeknow startup failed: ${receipt.error}`);
-              if (!receipt.fp) (err as Error & { retryWithoutSession?: boolean }).retryWithoutSession = true;
-              throw err;
-            }
-            if (!receipt.fp) throw new Error(`${harness} readiness receipt missing fp`);
-            if (!receipt.groups?.includes(endpoint.group)) {
-              throw new Error(`${harness} ${receipt.fp} did not join group ${endpoint.group}: ${(receipt.warnings ?? []).join("; ")}`);
-            }
-            let resumeId = plan.resumeId;
-            if (!resumeId && plan.discoverResumeId) {
-              const basePreset = this.harnesses.basePreset(harness);
-              if (basePreset) {
-                resumeId = discoverResumeId({
-                  preset: basePreset,
-                  launchId,
-                  launchedAtMs,
-                  agyBrainDir: this.config.agyBrainDir,
-                  codexSessionsDir: this.config.codexSessionsDir,
-                });
-              }
-            }
-            return {
-              fp: receipt.fp,
-              addr,
-              resumeId,
-              launchId: !resumeId && plan.discoverResumeId ? launchId : undefined,
-              launchedAtMs: !resumeId && plan.discoverResumeId ? launchedAtMs : undefined,
-            };
-          }
-          if (++checks % 10 === 0) {
-            const term = await this.hc.get(addr);
-            if (!term || term.state !== "live") throw new Error(`hc terminal ${addr} exited before letmeknow became ready`);
-          }
-          await waitForReceiptTick(readyFile, this.abort.signal);
-        }
-        throw new Error(`Timed out waiting for ${harness} ${addr} to join letmeknow group ${endpoint.group}`);
-      } catch (error) {
-        if (addr) await this.hc.killAndRemove(addr).catch(() => {});
-        throw error;
-      } finally {
-        rmSync(readyFile, { force: true });
       }
-    };
-
-    let launched: { fp: string; addr: string; resumeId?: string; launchId?: string; launchedAtMs?: number };
-    try {
-      launched = await launchAttempt(opts.savedFp);
-    } catch (error) {
-      if (!opts.savedFp || !(error as Error & { retryWithoutSession?: boolean })?.retryWithoutSession) throw error;
-      launched = await launchAttempt(undefined);
     }
-
     this.record({
       bind: conv,
-      fp: launched.fp,
+      fp,
       scope,
       group: endpoint.group,
       owned: true,
       harness,
-      ...(launched.resumeId ? { resumeId: launched.resumeId } : {}),
-      ...(launched.launchId ? { launchId: launched.launchId, launchedAtMs: launched.launchedAtMs } : {}),
-      hc: launched.addr,
+      ...(resumeId ? { resumeId } : {}),
+      ...(!resumeId && plan.discoverResumeId ? { launchId, launchedAtMs } : {}),
+      hc: addr,
     });
     const bound = this.bindingOfConv.get(key);
     const currentTopic = this.topicNameOfConv.get(key);
@@ -1593,10 +1483,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       bound.codexName = preparedName;
       if (preparedName !== this.codexTitle(conv)) this.syncCodexName(bound);
     }
-    if (bound && currentTopic && formatWhereLabel(currentTopic) !== spawnedWhere) {
+    if (bound && currentTopic && formatWhereLabel(currentTopic) !== whereAtLaunch) {
       this.syncWhereLabel(bound);
     }
-    return launched.fp;
+    return fp;
   }
 
   private async lookupHcTopicName(fp: string): Promise<string | undefined> {

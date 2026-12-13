@@ -1,4 +1,7 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, watch } from "node:fs";
+import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
@@ -116,6 +119,131 @@ export function sanitizeTerminalName(raw: string): string {
   return (cleaned || "tg").slice(0, 32);
 }
 
+// Only pre-label launches need this migration hint. A handover can change
+// the room behind a live terminal while leaving the launch arguments intact.
+function legacyRequestedGroups(argv?: string[]): string[] {
+  if (!argv) return [];
+  const wrapper = argv.slice(0, 2).findIndex(arg => /(?:^|[\\/])hc-lmk(?:-exec)?(?:\.cmd)?$/i.test(arg));
+  if (wrapper < 0) return [];
+  const encoded = argv[wrapper + (argv[wrapper + 1] === "_exec" ? 2 : 1)];
+  if (!encoded?.startsWith("v1:")) return [];
+  try {
+    const { join } = JSON.parse(Buffer.from(encoded.slice(3), "base64url").toString("utf8"));
+    return Array.isArray(join) ? join.filter(g => typeof g === "string" && g.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function conflictingGroup(expected: string, bound?: string, terminal?: HcTerminal | null): string | undefined {
+  const known = [bound, terminal?.labels?.group].filter(Boolean);
+  if (known.length) return known.find(group => group !== expected);
+  const requested = legacyRequestedGroups(terminal?.argv);
+  return requested.includes(expected) ? undefined : requested[0];
+}
+
+// hc-lmk atomically renames its receipt. Keep the polling interval as a
+// fallback on filesystems that drop notifications or cannot be watched.
+function waitForReceiptTick(file: string, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    let watcher: ReturnType<typeof watch> | undefined;
+    const timer = setTimeout(finish, 100);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      watcher?.close();
+      if (signal.aborted) reject(signal.reason);
+      else resolve();
+    }
+    signal.addEventListener("abort", finish, { once: true });
+    try {
+      watcher = watch(path.dirname(file), (_, name) => {
+        if ((!name || name === path.basename(file)) && existsSync(file)) finish();
+      });
+      watcher.on("error", () => watcher?.close());
+    } catch {
+      // The timer remains active.
+    }
+    if (existsSync(file)) finish(); // It may have arrived before watch() returned.
+  });
+}
+
+type StartupOptions = { stateDir: string; signal: AbortSignal; readyTimeoutMs?: number };
+type StartupReceipt = { fp?: string; groups?: string[]; warnings?: string[]; error?: string };
+
+async function readReceipt(
+  hc: HcClient, addr: string, spec: SpawnSpec, { signal, readyTimeoutMs = 90_000 }: StartupOptions,
+): Promise<StartupReceipt> {
+  const file = spec.readyFile;
+  const deadline = Date.now() + readyTimeoutMs;
+  let checks = 0;
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
+    if (++checks % 10 === 0) {
+      const term = await hc.get(addr);
+      if (!term || term.state !== "live") throw new Error(`hc terminal ${addr} exited before letmeknow became ready`);
+    }
+    await waitForReceiptTick(file, signal);
+  }
+  throw new Error(`Timed out waiting for ${spec.labels.harness} ${addr} to join letmeknow group ${spec.join}`);
+}
+
+export async function startHcTerminal(
+  hc: HcClient, spec: Omit<SpawnSpec, "readyFile">, options: StartupOptions,
+): Promise<{ addr: string; fp: string }> {
+  const dir = path.join(options.stateDir, "ready");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const harness = spec.labels.harness;
+  let session = spec.session;
+  while (true) {
+    options.signal.throwIfAborted();
+    const readyFile = path.join(dir, `${randomUUID()}.json`);
+    try {
+      const launch = { ...spec, session, readyFile };
+      const addr = await hc.spawn(launch);
+      let accepted = false;
+      try {
+        const receipt = await readReceipt(hc, addr, launch, options);
+        if (receipt?.error) {
+          // A failed resume before a route opened is safe to retry only
+          // after the original terminal has been successfully removed.
+          if (session && receipt.fp === undefined && typeof receipt.error === "string") {
+            session = undefined;
+            continue;
+          }
+          throw new Error(`${harness} letmeknow startup failed: ${receipt.error}`);
+        }
+        if (typeof receipt?.fp !== "string" || !receipt.fp.trim()) throw new Error(`${harness} readiness receipt missing fp`);
+        if (!Array.isArray(receipt.groups) || !receipt.groups.includes(spec.join)) {
+          const detail = Array.isArray(receipt.warnings) ? receipt.warnings.join("; ") : "";
+          throw new Error(`${harness} ${receipt.fp} did not join group ${spec.join}: ${detail}`);
+        }
+        accepted = true;
+        return { addr, fp: receipt.fp };
+      } finally {
+        if (!accepted) await hc.killAndRemove(addr);
+      }
+    } finally {
+      rmSync(readyFile, { force: true });
+    }
+  }
+}
+
+// hc run can fail after starting a program (e.g. saving its registry).
+// Only a definite name collision means no terminal started.
+function nameTaken(error: unknown): boolean {
+  const { stderr, stdout } = error as { stderr?: string; stdout?: string };
+  if (!stderr || stdout?.trim()) return false;
+  if (stderr.trim() === "name already exists") return true;
+  try {
+    return JSON.parse(stderr)?.error?.kind === "name_taken";
+  } catch {
+    return false;
+  }
+}
+
 export class Hc implements HcClient {
   private readonly command: string;
   private readonly hcLmk: string;
@@ -149,13 +277,15 @@ export class Hc implements HcClient {
       const args = [...base, ...(name ? ["--name", sanitizeTerminalName(name)] : []), ...tail];
       const { stdout } = await exec(this.hcLmk, args);
       const parsed = JSON.parse(stdout) as { address?: string };
-      if (!parsed.address) throw new Error(`${this.hcLmk} did not return an address: ${stdout.trim()}`);
+      if (typeof parsed?.address !== "string" || !parsed.address.trim()) {
+        throw new Error(`${this.hcLmk} did not return an address: ${stdout.trim()}`);
+      }
       return parsed.address;
     };
     try {
       return await runWith(spec.name);
     } catch (error) {
-      if (!spec.name) throw error;
+      if (!spec.name || !nameTaken(error)) throw error;
       return runWith(undefined);
     }
   }
