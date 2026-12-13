@@ -24,6 +24,7 @@ import {
   type HcTerminal,
   type HcWatchEvent,
 } from "./hc.ts";
+import { newestLines } from "./jsonl.ts";
 import { MEDIA_FIELDS, type ResetResult, type Telegram } from "./telegram.ts";
 import { conversation, conversationKey, type Conversation, type TimelineRecord } from "./timeline.ts";
 
@@ -1643,16 +1644,18 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     try {
       let content: string = event.content ?? "";
       if (event.truncated && log && existsSync(log)) {
-        const whole = readFileSync(log, "utf8").split("\n").slice(0, -1).findLast((line) => {
-          if (!line.includes(id)) return false;
+        for (const line of newestLines(log)) {
+          if (!line.includes(id)) continue;
           try {
             const item = JSON.parse(line);
-            return item.type === "message" && item.id === id && (!event.group || item.group === event.group);
+            if (item.type === "message" && item.id === id && (!event.group || item.group === event.group)) {
+              content = item.content;
+              break;
+            }
           } catch {
-            return false;
+            // Ignore malformed log entries, as for unrelated messages.
           }
-        });
-        if (whole) content = JSON.parse(whole).content;
+        }
       }
 
       const binding = this.bindingOfFp.get(`${scope}:${from}`);

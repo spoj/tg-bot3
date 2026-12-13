@@ -1,4 +1,5 @@
 import { appendFileSync, existsSync, readFileSync, truncateSync } from "node:fs";
+import { newestLines } from "./jsonl.ts";
 
 export type Conversation = { chat_id: number; message_thread_id?: number };
 export type TimelineEvent = { type: string; conversation?: Conversation } & Record<string, any>;
@@ -19,12 +20,19 @@ export class Timeline {
 
   constructor(path: string) {
     this.path = path;
+    this.seq = 0;
     if (existsSync(path)) {
       const bytes = readFileSync(path);
       const end = bytes.lastIndexOf(10) + 1;
       if (end < bytes.length) truncateSync(path, end);
+      // Still validate every committed row on restart, without retaining a
+      // second copy of the file and the entire decoded history.
+      for (let start = 0; start < end;) {
+        const nl = bytes.indexOf(10, start);
+        if (nl > start) this.seq = JSON.parse(bytes.toString("utf8", start, nl))?.seq ?? 0;
+        start = nl + 1;
+      }
     }
-    this.seq = this.read().at(-1)?.seq ?? 0;
   }
 
   read(): TimelineRecord[] {
@@ -33,7 +41,11 @@ export class Timeline {
   }
 
   find(predicate: (record: TimelineRecord) => boolean): TimelineRecord | undefined {
-    return this.read().findLast(predicate);
+    if (!existsSync(this.path)) return;
+    for (const line of newestLines(this.path)) {
+      const record = JSON.parse(line);
+      if (predicate(record)) return record;
+    }
   }
 
   publish(event: TimelineEvent): TimelineRecord {

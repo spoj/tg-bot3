@@ -1634,3 +1634,19 @@ test("Codex naming failures still launch the original CLI and deliver the first 
   assert.ok(!env.hc.spawns[0]!.spec.argv.includes("resume"));
   assert.ok(env.read("lmk-state.jsonl").some(e => e.bind && e.launchId && !e.resumeId));
 });
+
+test("truncated replies recover the newest complete matching room and message from the shared log", async (t) => {
+  const { bridge, state, requests } = setup(t, { entries: [{ topic: 9, fp: REMOTE_FP }] });
+  const log = state("shared.jsonl");
+  const event = { type: "message", id: "mid", group: "G_OWNER", from: REMOTE_FP, content: "short", truncated: true };
+  const row = (content: string, group = event.group) => JSON.stringify({ ...event, content, group });
+  const text = "complete 🐈 message";
+  writeFileSync(log, [
+    row("older"), row(text), row("wrong room", "other"), "malformed mid",
+    JSON.stringify({ type: "intro", id: event.id, content: "x".repeat(150000) }), row("partial"),
+  ].join("\n"));
+  await bridge["fromLmk"]("owner", event, log);
+  assert.equal(requests.at(-1)?.[1].text, text);
+  await bridge["fromLmk"]("owner", { ...event, id: "missing" }, log);
+  assert.equal(requests.at(-1)?.[1].text, "short");
+});
