@@ -38,6 +38,7 @@ Optional keys:
 - `deliver`: `hc-lmk` delivery mode (`"always"` default, or `"idle"`).
 - `idleCommand` (optional argv array) runs without a shell in `cwd` two seconds after bot-owned top-level sessions move from working to idle or done. Bursts coalesce. The bridge rechecks idle state, holds, monitors and children before running the command. New sessions receive `TG_BOT3_IDLE_COMMAND=1` so local completion hooks can skip duplicate work. Requires the event stream.
 - `idleMs` (default `3600000`, 1h).
+- `unbindIdleMs` (optional, disabled by default): when positive (e.g. `86400000` for 24h), automatically unbinds bot-owned conversations after that much inactivity (killing any reapable live terminal if still alive) so the next message starts a fresh session on the default harness and model while keeping topic names, Telegram history, and reply routing. Independent terminals are never unbound.
 
 - **Isolation:** `lmk.owner` serves the owner's chat and all independent agents in the owner group. `lmk.local` serves all other `allowed.json` chats (e.g. family/groups) in a separate machine-local `letmeknow` group so non-owner traffic never reaches other devices.
 - **`allowed.json`:** array of allowed user and chat IDs. Private chats of listed users are admitted; listed groups/channels are admitted only while a listed user is an admin. Unlisted senders are logged once per process as `telegram.access_request`.

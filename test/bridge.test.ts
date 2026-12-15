@@ -224,6 +224,8 @@ type SetupOptions = {
   codexSessionsDir?: string;
   nameCodexThread?: CodexThreadNamer;
   apiHook?: (method: string, params: any) => any;
+  idleMs?: number;
+  unbindIdleMs?: number;
   idleCommand?: string[];
   typingDelayMs?: number;
   typingIntervalMs?: number;
@@ -291,7 +293,8 @@ function setup(t: TestContext, opts: SetupOptions = {}) {
       agy: opts.agy,
       deliver: opts.deliver,
       botLabel: "test",
-      idleMs: 1_000,
+      idleMs: opts.idleMs ?? 1_000,
+      unbindIdleMs: opts.unbindIdleMs,
       idleCommand: opts.idleCommand,
       idleCommandDelayMs: 30,
       reapIntervalMs: 0,
@@ -1858,4 +1861,140 @@ test("a shared owner chat accepts resets only from the owner", async (t) => {
   assert.deepEqual(hc.killed, []);
   await reset(OWNER_USER);
   assert.deepEqual(hc.killed, ["t1"]);
+});
+
+test("unbindIdleMs reaps at idleMs, forgets harness/context after unbindIdleMs, and spares busy or independent terminals", async (t) => {
+  const { telegram, bridge, hc, wait, read } = setup(t, {
+    idleMs: 1_000,
+    unbindIdleMs: 10_000,
+    entries: [
+      { topicName: { chat_id: OWNER_CHAT, message_thread_id: 710 }, name: "Old Codex Topic" },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 711 }, fp: "ext_fp", scope: "owner", group: "G_OWNER", owned: false },
+    ],
+  });
+
+  // 1. Pin topic 710 to codex via /new codex and start a session.
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 101, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 710, text: "/new codex",
+      entities: [{ type: "bot_command", offset: 0, length: 4 }],
+    },
+  } as any);
+  await telegram.bot.handleUpdate({
+    update_id: 2,
+    message: {
+      message_id: 102, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 710, text: "start on codex",
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 1);
+  assert.equal(hc.spawns.length, 1);
+  assert.equal(hc.spawns[0]!.spec.labels.harness, "codex");
+  const t1 = hc.spawns[0]!.addr;
+  const fp1 = hc.spawns[0]!.fp;
+
+  // 2. While t1 is busy (not reapable), even past unbindIdleMs it is neither killed nor unbound.
+  const baseNow = Date.now();
+  await bridge.reapIdle(baseNow + 20_000);
+  assert.deepEqual(hc.killed, []);
+  assert.equal(bridge["bindingOfConv"].get(`${OWNER_CHAT}:710`)?.harness, "codex");
+
+  // 3. Once reapable at idleMs (< unbindIdleMs), t1 is reaped but codex binding stays resumable.
+  hc.reapable.add(t1);
+  await bridge.reapIdle(baseNow + 2_000);
+  assert.deepEqual(hc.killed, [t1]);
+  assert.equal(bridge["bindingOfConv"].get(`${OWNER_CHAT}:710`)?.harness, "codex");
+  assert.equal(bridge["bindingOfConv"].get(`${OWNER_CHAT}:710`)?.hc, undefined);
+
+  // 4. Past unbindIdleMs, the reaped codex binding is auto-unbound while the independent binding (711) stays intact.
+  await bridge.reapIdle(baseNow + 15_000);
+  assert.equal(bridge["bindingOfConv"].has(`${OWNER_CHAT}:710`), false);
+  assert.equal(bridge["bindingOfConv"].get(`${OWNER_CHAT}:711`)?.fp, "ext_fp");
+
+  // 5. Next message (even replying to old message 102) launches a fresh default agy session with topic name intact.
+  await telegram.bot.handleUpdate({
+    update_id: 3,
+    message: {
+      message_id: 103, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 710, text: "back after a day",
+      reply_to_message: { message_id: 102 },
+    },
+  } as any);
+  await wait("owner-calls.jsonl", 2);
+  assert.equal(hc.spawns.length, 2);
+  assert.equal(hc.spawns[1]!.spec.labels.harness, "agy");
+  assert.equal(hc.spawns[1]!.spec.labels.where, "tg:Old Codex Topic");
+  assert.equal(hc.spawns[1]!.spec.session, undefined);
+  assert.notEqual(hc.spawns[1]!.fp, fp1);
+  assert.ok(!hc.spawns[1]!.spec.argv.includes("--conversation"));
+  assert.ok(read("lmk-state.jsonl").some((e) => e.unbind?.message_thread_id === 710));
+});
+
+test("unbindIdleMs lazily forgets stale bindings on arrival and preserves lastActiveMs across restart", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tg-bot3-unbind-restart-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+
+  const oldIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const recentIso = new Date(Date.now() - 60_000).toISOString();
+  // Thread 720: last real user message 48h ago, plus a scheduled host send 1m ago (must NOT refresh activity).
+  // Thread 721: last real user message 1m ago (must remain bound).
+  const timelineSeed = [
+    { seq: 1, t: oldIso, type: "telegram.message", conversation: { chat_id: OWNER_CHAT, message_thread_id: 720 }, payload: { message_id: 1, text: "old" } },
+    { seq: 2, t: recentIso, type: "telegram.sent", conversation: { chat_id: OWNER_CHAT, message_thread_id: 720 }, request: { method: "sendMessage", text: "cron brief" }, response: { message_id: 2 } },
+    { seq: 3, t: recentIso, type: "telegram.message", conversation: { chat_id: OWNER_CHAT, message_thread_id: 721 }, payload: { message_id: 3, text: "fresh" } },
+  ];
+  writeFileSync(path.join(dir, "timeline.jsonl"), timelineSeed.map((r) => JSON.stringify(r) + "\n").join(""));
+
+  const env1 = setup(t, {
+    dir,
+    idleMs: 3600_000,
+    unbindIdleMs: 24 * 3600_000,
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 720 }, fp: "old_codex_fp", scope: "owner", group: "G_OWNER", owned: true, harness: "codex", resumeId: "019a0000-0000-7000-8000-000000000720" },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 721 }, fp: "fresh_codex_fp", scope: "owner", group: "G_OWNER", owned: true, harness: "codex", resumeId: "019a0000-0000-7000-8000-000000000721" },
+    ],
+  });
+
+  // Without running reapIdle first, messaging 720 lazily unbinds stale codex and launches fresh agy.
+  await env1.telegram.bot.handleUpdate({
+    update_id: 10,
+    message: {
+      message_id: 201, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 720, text: "wake stale topic",
+    },
+  } as any);
+  await env1.wait("owner-calls.jsonl", 1);
+  assert.equal(env1.hc.spawns.length, 1);
+  assert.equal(env1.hc.spawns[0]!.spec.labels.harness, "agy");
+  assert.equal(env1.hc.spawns[0]!.spec.session, undefined);
+
+  // Messaging 721 (< 24h old) still resumes its codex session.
+  await env1.telegram.bot.handleUpdate({
+    update_id: 11,
+    message: {
+      message_id: 202, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER),
+      is_topic_message: true, message_thread_id: 721, text: "continue fresh topic",
+    },
+  } as any);
+  await env1.wait("owner-calls.jsonl", 2);
+  assert.equal(env1.hc.spawns.length, 2);
+  assert.equal(env1.hc.spawns[1]!.spec.labels.harness, "codex");
+  assert.equal(env1.hc.spawns[1]!.spec.session, "fresh_codex_fp");
+
+  // Reap 720 with persisted lastActiveMs, restart bridge, and verify persisted lastActiveMs survives restart.
+  const t720 = env1.hc.spawns[0]!.addr;
+  env1.hc.reapable.add(t720);
+  await env1.bridge.reapIdle(Date.now() + 4_000_000);
+  await env1.bridge.stop();
+
+  const env2 = setup(t, { dir, idleMs: 3600_000, unbindIdleMs: 24 * 3600_000 });
+  const b720 = env2.bridge["bindingOfConv"].get(`${OWNER_CHAT}:720`);
+  assert.ok(b720 && b720.harness === "agy" && !b720.hc);
+  // Not expired yet at +1h, expired at +25h.
+  await env2.bridge.reapIdle(b720.lastActiveMs + 3600_000);
+  assert.equal(env2.bridge["bindingOfConv"].has(`${OWNER_CHAT}:720`), true);
+  await env2.bridge.reapIdle(b720.lastActiveMs + 25 * 3600_000);
+  assert.equal(env2.bridge["bindingOfConv"].has(`${OWNER_CHAT}:720`), false);
 });

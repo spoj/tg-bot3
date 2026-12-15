@@ -43,6 +43,7 @@ export type BridgeConfig = {
   deliver?: DeliverMode;
   botLabel: string;
   idleMs?: number;
+  unbindIdleMs?: number;
   idleCommand?: string[];
   idleCommandDelayMs?: number;
   reapIntervalMs?: number;
@@ -305,6 +306,7 @@ export class Bridge {
   private readonly bindingOfFp = new Map<string, Binding>();
   private readonly ownedConvByFp = new Map<string, Conversation>();
   private readonly topicNameOfConv = new Map<string, string>();
+  private readonly timelineLastActiveByConv = new Map<string, number>();
   private readonly pendingHarness = new Map<string, string>();
   private readonly msgByTg = new Map<string, MsgEntry>();
   private readonly tgByLmk = new Map<string, { chat: number; tg: number }>();
@@ -343,7 +345,7 @@ export class Bridge {
       owner: new LmkEndpoint("owner", config.owner, config.letmeknow, this.abort, onEvent, onError),
       local: config.local ? new LmkEndpoint("local", config.local, config.letmeknow, this.abort, onEvent, onError) : undefined,
     };
-    this.seedTopicNamesFromTimeline();
+    this.seedFromTimeline();
     if (existsSync(this.statePath)) {
       chmodSync(this.statePath, 0o600);
       const bytes = readFileSync(this.statePath);
@@ -353,9 +355,10 @@ export class Bridge {
     }
   }
 
-  private seedTopicNamesFromTimeline(): void {
+  private seedFromTimeline(): void {
     const timelinePath = path.join(this.stateDir, "timeline.jsonl");
     if (!existsSync(timelinePath)) return;
+    const wantActivity = Boolean(this.config.unbindIdleMs && this.config.unbindIdleMs > 0);
     const text = readFileSync(timelinePath, "utf8");
     let start = 0;
     while (start < text.length) {
@@ -363,7 +366,9 @@ export class Bridge {
       const end = nl === -1 ? text.length : nl;
       const line = text.slice(start, end);
       start = end + 1;
-      if (!line || (!line.includes("forum_topic") && !line.includes("ForumTopic"))) continue;
+      if (!line) continue;
+      const hasTopicMarker = line.includes("forum_topic") || line.includes("ForumTopic");
+      if (!hasTopicMarker && (!wantActivity || line.includes('"type":"telegram.sent"'))) continue;
       let rec: Json;
       try {
         rec = JSON.parse(line);
@@ -375,6 +380,15 @@ export class Bridge {
       const chatId = typeof conv?.chat_id === "number" ? conv.chat_id : undefined;
       const threadId = typeof conv?.message_thread_id === "number" ? conv.message_thread_id : undefined;
       if (chatId === undefined) continue;
+      if (wantActivity && type && type !== "telegram.sent" && typeof rec?.t === "string") {
+        const ms = Date.parse(rec.t);
+        if (Number.isFinite(ms)) {
+          const convKey = conversationKey(conversation(chatId, threadId));
+          const prev = this.timelineLastActiveByConv.get(convKey) ?? 0;
+          if (ms > prev) this.timelineLastActiveByConv.set(convKey, ms);
+        }
+      }
+      if (!hasTopicMarker) continue;
       if (type === "telegram.sent") {
         const req = rec?.request;
         const method = typeof req?.method === "string" ? req.method : "";
@@ -581,23 +595,46 @@ export class Bridge {
     return { ok: true, harness: resolved ?? this.defaultHarness };
   }
 
+  private isUnbindExpired(binding: Binding, now = Date.now()): boolean {
+    const unbindIdleMs = this.config.unbindIdleMs;
+    return Boolean(
+      unbindIdleMs && unbindIdleMs > 0
+      && binding.owned
+      && now - binding.lastActiveMs >= unbindIdleMs,
+    );
+  }
+
   async reapIdle(now = Date.now()): Promise<void> {
     const idleMs = this.config.idleMs ?? DEFAULT_IDLE_MS;
     for (const binding of [...this.bindingOfConv.values()]) {
       if (this.abort.signal.aborted) return;
-      if (!binding.owned || !binding.hc) continue;
-      if (now - binding.lastActiveMs < idleMs) continue;
-      const addr = binding.hc;
+      if (!binding.owned) continue;
+      const shouldUnbind = this.isUnbindExpired(binding, now);
+      const shouldReap = Boolean(binding.hc) && now - binding.lastActiveMs >= idleMs;
+      if (!shouldUnbind && !shouldReap) continue;
       await this.enqueue(binding.conv, async () => {
         if (this.abort.signal.aborted) return;
         const current = this.bindingOfConv.get(conversationKey(binding.conv));
-        if (!current || !current.owned || current.hc !== addr) return;
-        if (now - current.lastActiveMs < idleMs) return;
-        if (!(await this.hc.isReapable(addr))) return;
-        this.maybeDiscoverResumeId(current);
-        await this.preserveWhereBeforeReap(current, addr);
-        await this.hc.killAndRemove(addr);
-        this.record({ reaped: current.conv, hc: addr });
+        if (!current || !current.owned) return;
+        const unbindNow = this.isUnbindExpired(current, now);
+        const reapNow = Boolean(current.hc) && now - current.lastActiveMs >= idleMs;
+        if (!unbindNow && !reapNow) return;
+        if (current.hc) {
+          const addr = current.hc;
+          if (!(await this.hc.isReapable(addr))) return;
+          if (!unbindNow) this.maybeDiscoverResumeId(current);
+          await this.preserveWhereBeforeReap(current, addr);
+          await this.hc.killAndRemove(addr);
+          if (unbindNow) {
+            this.record({ unbind: current.conv });
+          } else {
+            this.record({ reaped: current.conv, hc: addr, lastActiveMs: current.lastActiveMs });
+          }
+          return;
+        }
+        if (unbindNow) {
+          this.record({ unbind: current.conv });
+        }
       });
     }
   }
@@ -1138,6 +1175,19 @@ export class Bridge {
   private async ensureOwnedAlive(binding: Binding): Promise<string> {
     const endpoint = this.endpoints[binding.scope]!;
     const alive = binding.hc ? await this.hc.get(binding.hc) : null;
+    if (this.isUnbindExpired(binding)) {
+      if (alive?.state === "live") {
+        if (await this.hc.isReapable(binding.hc!)) {
+          await this.preserveWhereBeforeReap(binding, binding.hc!);
+          await this.hc.killAndRemove(binding.hc!);
+          this.record({ unbind: binding.conv });
+          return this.launchOrResume(binding.conv, binding.scope);
+        }
+      } else {
+        this.record({ unbind: binding.conv });
+        return this.launchOrResume(binding.conv, binding.scope);
+      }
+    }
     const mismatch = conflictingGroup(endpoint.group, binding.group, alive);
     if (alive?.state === "live") {
       if (!mismatch) return binding.fp;
@@ -1324,6 +1374,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       ...(resumeId ? { resumeId } : {}),
       ...(!resumeId && plan.discoverResumeId ? { launchId, launchedAtMs } : {}),
       hc: addr,
+      lastActiveMs: Date.now(),
     });
     const bound = this.bindingOfConv.get(key);
     const currentTopic = this.topicNameOfConv.get(key);
@@ -1550,9 +1601,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
   }
 
   private recordTelegramResult(chat: number, scope: Scope, lmkId: string, fp: string, result: any): void {
+    const atMs = Date.now();
     for (const item of Array.isArray(result) ? result : [result]) {
       if (item?.message_id && (item.chat?.id ?? chat) === chat) {
-        this.record({ chat, tg: item.message_id, lmk: lmkId, scope, fp });
+        this.record({ chat, tg: item.message_id, lmk: lmkId, scope, fp, atMs });
         if (item.poll?.id) this.record({ chat, poll: item.poll.id, lmk: lmkId, scope, fp });
       }
     }
@@ -1564,7 +1616,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
 
   private finishPending(seq: number, error?: unknown): void {
     // Legacy journal key. This closes a local attempt, including failures.
-    this.record({ delivered: seq, ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }) });
+    this.record({
+      delivered: seq,
+      ...(error === undefined ? { atMs: Date.now() } : { error: error instanceof Error ? error.message : String(error) }),
+    });
   }
 
   private record(entry: Json): void {
@@ -1586,7 +1641,12 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       return;
     }
     if ("delivered" in entry) {
+      const done = this.pending.get(entry.delivered);
       this.pending.delete(entry.delivered);
+      if (done && entry.error === undefined && typeof entry.atMs === "number") {
+        const prev = this.bindingOfConv.get(conversationKey(done.conv));
+        if (prev) prev.lastActiveMs = Math.max(prev.lastActiveMs, entry.atMs);
+      }
       return;
     }
     if ("unbind" in entry) {
@@ -1602,7 +1662,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     if ("reaped" in entry) {
       const key = conversationKey(entry.reaped);
       const prev = this.bindingOfConv.get(key);
-      if (prev && (!entry.hc || prev.hc === entry.hc)) prev.hc = undefined;
+      if (prev && (!entry.hc || prev.hc === entry.hc)) {
+        prev.hc = undefined;
+        if (typeof entry.lastActiveMs === "number") prev.lastActiveMs = entry.lastActiveMs;
+      }
       return;
     }
     if ("topicName" in entry) {
@@ -1649,6 +1712,12 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       } else if (!harness && owned) {
         harness = this.defaultHarness;
       }
+      const timelineTs = this.timelineLastActiveByConv.get(key);
+      const lastActiveMs = typeof entry.lastActiveMs === "number"
+        ? entry.lastActiveMs
+        : typeof entry.launchedAtMs === "number"
+          ? Math.max(entry.launchedAtMs, timelineTs ?? 0)
+          : (timelineTs ?? Date.now());
       const binding: Binding = {
         conv,
         fp: entry.fp,
@@ -1660,7 +1729,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
         launchId: typeof entry.launchId === "string" ? entry.launchId : undefined,
         launchedAtMs: typeof entry.launchedAtMs === "number" ? entry.launchedAtMs : undefined,
         hc: entry.hc,
-        lastActiveMs: Date.now(),
+        lastActiveMs,
       };
       this.bindingOfConv.set(key, binding);
       this.bindingOfFp.set(`${scope}:${entry.fp}`, binding);
@@ -1700,6 +1769,10 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       };
       this.msgByTg.set(`${msg.chat}:${msg.tg}`, msg);
       if (!msg.fp) this.tgByLmk.set(`${msg.scope}:${msg.lmk}`, { chat: msg.chat, tg: msg.tg });
+      else if (typeof entry.atMs === "number") {
+        const b = this.bindingOfFp.get(`${msg.scope}:${msg.fp}`);
+        if (b) b.lastActiveMs = Math.max(b.lastActiveMs, entry.atMs);
+      }
     }
   }
 }

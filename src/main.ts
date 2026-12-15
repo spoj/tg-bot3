@@ -20,6 +20,7 @@ type Config = {
   hcLmk?: string;
   deliver?: DeliverMode;
   idleMs?: number;
+  unbindIdleMs?: number;
   idleCommand?: string[];
   lmk: {
     letmeknow: string;
@@ -46,6 +47,10 @@ if (!config.lmk?.owner?.session || !config.lmk?.owner?.group) {
 }
 if (config.deliver !== undefined && config.deliver !== "always" && config.deliver !== "idle") {
   console.error(`config.json deliver must be "always" or "idle"`);
+  process.exit(1);
+}
+if (config.unbindIdleMs !== undefined && (typeof config.unbindIdleMs !== "number" || !Number.isFinite(config.unbindIdleMs) || config.unbindIdleMs < 0)) {
+  console.error(`config.json unbindIdleMs must be a non-negative finite number`);
   process.exit(1);
 }
 if (config.idleCommand !== undefined && (!Array.isArray(config.idleCommand) || !config.idleCommand.length
@@ -92,6 +97,7 @@ bridge = new Bridge(
     deliver: config.deliver,
     botLabel: (path.basename(stateDir) === "bot" ? path.basename(path.dirname(stateDir)) : path.basename(stateDir)) || "default",
     idleMs: config.idleMs,
+    unbindIdleMs: config.unbindIdleMs,
     idleCommand: config.idleCommand,
   },
   stateDir,
