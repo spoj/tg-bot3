@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { GrammyError, InputFile } from "grammy";
-import type { CodexThreadNamer } from "./codex.ts";
+import { nameFreshCodex, type CodexThreadNamer } from "./codex.ts";
 import {
   discoverResumeId,
   formatLaunchMarker,
@@ -1307,23 +1307,6 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       ?? this.pendingHarness.get(key)
       ?? this.defaultHarness;
 
-    let preparedId = opts.resumeId;
-    let preparedName: string | undefined;
-    const bin = this.harnesses.localCodexBin(harness);
-    if (bin && this.config.nameCodexThread) {
-      const name = this.codexTitle(conv);
-      try {
-        preparedId = await this.config.nameCodexThread({
-          bin, cwd: this.config.cwd, threadId: preparedId, name, signal: this.abort.signal,
-        });
-        preparedName = name;
-      } catch (error) {
-        this.abort.signal.throwIfAborted();
-        // Older Codex versions can still launch and discover their ID by marker.
-        this.report(error);
-      }
-    }
-
     const launchId = randomUUID();
     const launchedAtMs = Date.now();
     const agentsMd = path.join(this.stateDir, "AGENTS.md");
@@ -1338,7 +1321,7 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       promptFile,
       agentsMdPath: hasAgentsMd ? agentsMd : undefined,
       bridgeSession: endpoint.session,
-      resumeId: preparedId,
+      resumeId: opts.resumeId,
       launchId,
     });
     const hcName = `tg-${String(conv.chat_id).replace("-", "g")}-${conv.message_thread_id ?? 0}`;
@@ -1364,6 +1347,18 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
       argv: plan.argv,
     }, { stateDir: this.stateDir, signal: this.abort.signal, readyTimeoutMs: this.config.readyTimeoutMs });
     let resumeId = plan.resumeId;
+    let codexName: string | undefined;
+    const manageCodexName = this.config.nameCodexThread && this.harnesses.localCodexBin(harness);
+    if (!resumeId && manageCodexName) {
+      try {
+        const fresh = await nameFreshCodex(this.hc, addr, conv.message_thread_id ?? conv.chat_id, this.abort.signal);
+        resumeId = fresh.threadId;
+        codexName = fresh.name;
+      } catch (error) {
+        // Keep the running terminal and deliver even if naming is unavailable.
+        this.report(error);
+      }
+    }
     if (!resumeId && plan.discoverResumeId) {
       const basePreset = this.harnesses.basePreset(harness);
       if (basePreset) {
@@ -1390,9 +1385,9 @@ Incoming Telegram updates arrive as letmeknow messages from ${endpoint.session};
     });
     const bound = this.bindingOfConv.get(key);
     const currentTopic = this.topicNameOfConv.get(key);
-    if (bound && preparedName) {
-      bound.codexName = preparedName;
-      if (preparedName !== this.codexTitle(conv)) this.syncCodexName(bound);
+    if (bound && manageCodexName) {
+      bound.codexName = codexName;
+      if (codexName !== this.codexTitle(conv)) this.syncCodexName(bound);
     }
     if (bound && currentTopic && formatWhereLabel(currentTopic) !== whereAtLaunch) {
       this.syncWhereLabel(bound);

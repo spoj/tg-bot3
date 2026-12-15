@@ -1,18 +1,49 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { HcClient } from "./hc.ts";
+
+const THREAD_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+// Let the local TUI create a fresh thread. A cold resume of an empty thread
+// loses model defaults. Only the live TUI can name it before the first turn.
+export async function nameFreshCodex(
+  hc: Pick<HcClient, "get" | "keys">, addr: string, topic: number, signal: AbortSignal,
+): Promise<{ threadId: string; name: string }> {
+  if (!hc.keys || !Number.isSafeInteger(topic)) throw new Error("Codex launch needs hc keys and a numeric topic");
+  const name = `tg ${topic}`;
+  const deadline = Date.now() + 5_000;
+  let threadId: string | undefined;
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+    const term = await hc.get(addr);
+    if (term?.state !== "live" || term.status?.state === "blocked" || term.turn) break;
+    if (term.status?.app === "codex" && term.status.state === "idle" && term.turn === 0) {
+      if (threadId && term.title === name) return { threadId, name };
+      if (!threadId && term.title && THREAD_ID.test(term.title)) {
+        threadId = term.title;
+        // Never type Telegram-provided text. User titles go through the RPC below.
+        const keys = [...`/rename ${name}`].map(k => k === " " ? "space" : k);
+        await hc.keys(addr, [...keys, "enter"], signal);
+      }
+    }
+    await sleep(50, undefined, { signal });
+  }
+  throw new Error(`Could not confirm the initial Codex title on ${addr}`);
+}
 
 export type CodexThreadNamer = (opts: {
   bin: string;
   cwd: string;
   name: string;
-  threadId?: string;
+  threadId: string;
   signal: AbortSignal;
-}) => Promise<string>;
+}) => Promise<void>;
 
-// Create a saved, named thread before the TUI sees any input. Renames only
-// touch the saved name, never resume a running thread or type into its TUI.
+// Only update the saved name. The live terminal may be busy by now.
 export const nameCodexThread: CodexThreadNamer = async ({ bin, cwd, name, threadId, signal }) => {
   signal.throwIfAborted();
+  if (!THREAD_ID.test(threadId)) throw new Error("Invalid Codex thread ID");
   const child = spawn(bin, ["app-server", "--stdio"], {
     cwd, signal, timeout: 10_000, killSignal: "SIGTERM", stdio: ["pipe", "pipe", "ignore"],
   });
@@ -43,24 +74,9 @@ export const nameCodexThread: CodexThreadNamer = async ({ bin, cwd, name, thread
       capabilities: { experimentalApi: true },
     });
     send({ method: "initialized" });
-    let initialEffort: string | null | undefined;
-    if (!threadId) {
-      const result = await rpc("thread/start", { cwd, ephemeral: false });
-      threadId = result.thread?.id;
-      initialEffort = result.reasoningEffort;
-    }
-    if (!threadId || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(threadId)) {
-      throw new Error("Invalid Codex thread ID");
-    }
     await rpc("thread/name/set", { threadId, name });
-    // Naming an empty thread can persist a null effort. Save the resolved
-    // value before the first TUI resume without changing existing threads.
-    if (initialEffort) {
-      await rpc("thread/settings/update", { threadId, effort: initialEffort });
-    }
     child.stdin.end();
     if (await closed !== 0) throw new Error("Codex app-server exited abnormally");
-    return threadId;
   } finally {
     lines.close();
     if (child.exitCode === null) child.kill();

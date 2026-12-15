@@ -35,6 +35,11 @@ class FakeHc implements HcClient {
   terminals = new Map<string, HcTerminal>();
   reapable = new Set<string>();
   killed: string[] = [];
+  keyCalls: string[][] = [];
+  async keys(address: string, keys: string[]): Promise<void> {
+    this.keyCalls.push(keys);
+    this.terminals.get(address)!.title = keys.slice(8, -1).map(k => k === "space" ? " " : k).join("");
+  }
   labelCalls: Array<{ address: string; labels: Record<string, string> }> = [];
   compactListLive = false;
   nextFp?: (spec: SpawnSpec, n: number) => string;
@@ -1551,17 +1556,26 @@ test("idle command coalesces owned completions and skips resumed, child, unrelat
   assert.deepEqual(read("idle.jsonl"), [1]);
 });
 
-test("managed Codex launches already named, mirrors topic edits, and preserves the thread across reap", async (t) => {
-  const calls: Array<[string, string | undefined, string]> = [];
+test("managed Codex starts fresh, mirrors topic edits and resumes only after reap", async (t) => {
+  const calls: Array<[string, string, string]> = [];
   const env = setup(t, {
     harness: "alternate",
     harnesses: { alternate: { preset: "codex", bin: "custom-codex" } },
     nameCodexThread: async ({ bin, name, threadId }) => {
       calls.push([bin, threadId, name]);
-      return threadId ?? ("thread-" + calls.length);
     },
   });
+  const first = "11111111-1111-7111-8111-111111111111";
+  const second = "22222222-2222-7222-8222-222222222222";
+  env.hc.onSpawn = (_spec, n, addr) => {
+    const term = env.hc.terminals.get(addr)!;
+    term.title = n === 1 ? first : second;
+    term.turn = 0;
+    term.status = { app: "codex", state: "idle" };
+  };
   const conv = { chat_id: OWNER_CHAT, message_thread_id: 20986 };
+  // Name edits are queued separately from delivery on this conversation.
+  const drain = () => env.bridge["enqueue"](conv, async () => {});
   const update = (id: number, fields: object) => env.telegram.bot.handleUpdate({
     update_id: id,
     message: {
@@ -1572,33 +1586,43 @@ test("managed Codex launches already named, mirrors topic edits, and preserves t
   const reply = { reply_to_message: { message_id: 200, forum_topic_created: { name: "/new codex", icon_color: 1 } } };
   await update(1, { text: "first", ...reply });
   await env.wait("owner-calls.jsonl", 1);
-  assert.deepEqual(calls, [["custom-codex", undefined, "tg 20986"]]);
+  assert.deepEqual(calls, []);
+  const rename = [..."/rename", "space", "t", "g", "space", ..."20986", "enter"];
+  assert.deepEqual(env.hc.keyCalls, [rename]);
   const argv = env.hc.spawns[0]!.spec.argv;
-  assert.deepEqual(argv.slice(0, 2), ["custom-codex", "resume"]);
-  assert.equal(argv.at(-1), "thread-1");
+  assert.deepEqual(argv.slice(0, 2), ["custom-codex", "--no-daemon"]);
+  assert.ok(argv.includes('tui.terminal_title=["thread-title"]'));
+  assert.ok(!argv.includes("resume"));
   assert.ok(argv.some(a => a.startsWith("developer_instructions=")));
-  assert.ok(env.read("lmk-state.jsonl").some(e => e.bind && e.resumeId === "thread-1"));
+  assert.ok(env.read("lmk-state.jsonl").some(e => e.bind && e.resumeId === first));
 
   env.lmkEvent("owner", "rename", "spawn1", { content: 'tg: {"method":"editForumTopic","name":"New title"}' });
   await env.wait("owner-calls.jsonl", 2);
   await update(2, { text: "follow-up", ...reply });
   await env.wait("owner-calls.jsonl", 3);
-  assert.deepEqual(calls.slice(1), [["custom-codex", "thread-1", "New title"]]);
+  assert.deepEqual(calls, [["custom-codex", first, "New title"]]);
 
   await update(3, { forum_topic_edited: { name: "名字 → /new" } });
   await env.wait("owner-calls.jsonl", 4);
-  assert.deepEqual(calls[2], ["custom-codex", "thread-1", "名字 → /new"]);
+  await drain();
+  assert.deepEqual(calls[1], ["custom-codex", first, "名字 → /new"]);
   env.hc.reapable.add("t1");
   await env.bridge.reapIdle(Date.now() + 2_000);
   await update(4, { text: "resume", ...reply });
   await env.wait("owner-calls.jsonl", 5);
-  assert.deepEqual(calls[3], ["custom-codex", "thread-1", "名字 → /new"]);
-  assert.equal(env.hc.spawns[1]!.spec.argv.at(-1), "thread-1");
+  await drain();
+  assert.deepEqual(calls[2], ["custom-codex", first, "名字 → /new"]);
+  assert.equal(env.hc.spawns[1]!.spec.argv.at(-1), first);
+  assert.equal(env.hc.spawns[1]!.spec.argv[1], "resume");
+  assert.deepEqual(env.hc.keyCalls, [rename]);
   await env.bridge.resetConversation(conv);
   await update(5, { text: "start again", ...reply });
   await env.wait("owner-calls.jsonl", 6);
-  assert.deepEqual(calls[4], ["custom-codex", undefined, "名字 → /new"]);
-  assert.equal(env.hc.spawns[2]!.spec.argv.at(-1), "thread-5");
+  await drain();
+  assert.deepEqual(calls[3], ["custom-codex", second, "名字 → /new"]);
+  assert.ok(!env.hc.spawns[2]!.spec.argv.includes("resume"));
+  assert.deepEqual(env.hc.keyCalls, [rename, rename]);
+  assert.ok(env.read("lmk-state.jsonl").some(e => e.bind && e.resumeId === second));
   assert.ok(!env.hc.spawns[2]!.spec.argv.join(" ").includes("名字"));
 });
 
@@ -1620,7 +1644,6 @@ test("startup reconciles only live, managed, local Codex topics", async (t) => {
     })),
     nameCodexThread: async ({ name, threadId }) => {
       calls.push(threadId + " " + name);
-      return threadId!;
     },
   });
   for (let i = 0; i < 100 && !calls.length; i++) await sleep(10);
@@ -1632,14 +1655,17 @@ test("Codex naming failures still launch the original CLI and deliver the first 
   const errors = t.mock.method(console, "error", (..._args: unknown[]) => {});
   const env = setup(t, {
     harness: "codex",
-    nameCodexThread: async () => { throw new Error("unsupported app-server"); },
+    nameCodexThread: async () => { assert.fail("No thread ID yet"); },
   });
+  env.hc.onSpawn = (_spec, _n, addr) => env.hc.setStatus(addr, "blocked");
   await env.telegram.bot.handleUpdate({
     update_id: 1,
     message: { message_id: 101, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), text: "hello" },
   } as any);
   await env.wait("owner-calls.jsonl", 1);
-  assert.ok(errors.mock.calls.some(c => c.arguments.includes("unsupported app-server")));
+  assert.ok(errors.mock.calls.some(c => c.arguments.some(a => String(a).includes("initial Codex title"))));
+  assert.deepEqual(env.hc.keyCalls, []);
+  assert.equal(env.hc.spawns.length, 1);
   assert.equal(env.hc.spawns[0]!.spec.argv[0], "codex");
   assert.ok(!env.hc.spawns[0]!.spec.argv.includes("resume"));
   assert.ok(env.read("lmk-state.jsonl").some(e => e.bind && e.launchId && !e.resumeId));

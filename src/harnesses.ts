@@ -134,6 +134,8 @@ const claudePreset: HarnessPreset = {
   },
 };
 
+const isRemoteCodexArg = (arg: string) => /^--(?:remote|cloud)(?:=|$)/.test(arg);
+
 const codexPreset: HarnessPreset = {
   name: "codex",
   defaultBin: "codex",
@@ -145,6 +147,8 @@ const codexPreset: HarnessPreset = {
       "--dangerously-bypass-approvals-and-sandbox",
       "--dangerously-bypass-hook-trust",
       "-c", "check_for_update_on_startup=false",
+      // Until renamed, thread-title reports the full UUID. thread-id truncates it.
+      ...(!ctx.resumeId && !extraArgs.some(isRemoteCodexArg) ? ["-c", 'tui.terminal_title=["thread-title"]'] : []),
       "-c", `developer_instructions=${tomlString(ctx.promptText)}`,
       ...extraArgs,
     ];
@@ -239,7 +243,7 @@ export class HarnessRegistry {
   localCodexBin(name: string): string | undefined {
     const entry = this.entries.get(this.resolveName(name) ?? "");
     if (entry?.basePreset !== "codex") return undefined;
-    if (entry.override?.args?.some((arg) => /^--(?:remote|cloud)(?:=|$)/.test(arg))) return undefined;
+    if (entry.override?.args?.some(isRemoteCodexArg)) return undefined;
     return entry.override?.bin ?? entry.preset.defaultBin;
   }
 
@@ -359,8 +363,12 @@ function discoverCodexResumeId(sessionsDir: string, marker: string, launchedAtMs
     const nl = head.indexOf("\n");
     const firstLine = nl >= 0 ? head.slice(0, nl) : head;
     try {
-      const parsed = JSON.parse(firstLine) as { type?: string; payload?: { id?: string; session_id?: string } };
+      const parsed = JSON.parse(firstLine) as {
+        type?: string; payload?: { id?: string; session_id?: string; source?: { subagent?: unknown } };
+      };
       if (parsed.type === "session_meta") {
+        // A v2 worker can inherit the launch marker in its parent's history.
+        if (parsed.payload?.source?.subagent) continue;
         const candidateId = parsed.payload?.id ?? parsed.payload?.session_id;
         if (typeof candidateId === "string" && UUID_RE.test(candidateId)) id = candidateId;
       }

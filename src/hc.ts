@@ -9,12 +9,14 @@ const exec = promisify(execFile);
 
 export type DeliverMode = "always" | "idle";
 
-export type HcStatus = { state?: string; msg?: string };
+export type HcStatus = { state?: string; msg?: string; app?: string };
 
 export type HcTerminal = {
   address: string;
   state: "live" | "finished";
   name?: string | null;
+  title?: string;
+  turn?: number;
   where?: string;
   parent?: string | null;
   status?: HcStatus | null;
@@ -60,6 +62,7 @@ export type SpawnSpec = {
 export interface HcClient {
   spawn(spec: SpawnSpec): Promise<string>;
   get(address: string): Promise<HcTerminal | null>;
+  keys?(address: string, keys: string[], signal: AbortSignal): Promise<void>;
   isReapable(address: string): Promise<boolean>;
   killAndRemove(address: string): Promise<void>;
   label?(address: string, labels: Record<string, string>): Promise<void>;
@@ -80,10 +83,11 @@ export function extractStatusState(status: HcStatus | string | null | undefined)
 function normalizeStatus(raw: unknown): HcStatus | null {
   if (typeof raw === "string") return { state: raw };
   if (raw && typeof raw === "object") {
-    const obj = raw as { state?: unknown; msg?: unknown };
+    const obj = raw as { state?: unknown; msg?: unknown; app?: unknown };
     const out: HcStatus = {};
     if (typeof obj.state === "string") out.state = obj.state;
     if (typeof obj.msg === "string") out.msg = obj.msg;
+    if (typeof obj.app === "string") out.app = obj.app;
     return Object.keys(out).length ? out : null;
   }
   return null;
@@ -104,6 +108,8 @@ function normalizeTerminal(raw: any): HcTerminal {
     address: String(raw?.address ?? ""),
     state: raw?.state === "live" ? "live" : "finished",
     name: typeof raw?.name === "string" ? raw.name : null,
+    title: typeof raw?.title === "string" ? raw.title : undefined,
+    turn: typeof raw?.turn === "number" ? raw.turn : undefined,
     where: typeof raw?.where === "string" ? raw.where : labels?.where,
     parent: raw?.parent ?? null,
     status: normalizeStatus(raw?.status),
@@ -298,6 +304,10 @@ export class Hc implements HcClient {
       if (error?.code === 3 || /not_found/.test(String(error?.stderr ?? error?.stdout ?? ""))) return null;
       throw error;
     }
+  }
+
+  async keys(address: string, keys: string[], signal: AbortSignal): Promise<void> {
+    await exec(this.command, ["keys", "--json", "--", address, ...keys], { signal, timeout: 5_000 });
   }
 
   async label(address: string, labels: Record<string, string>): Promise<void> {

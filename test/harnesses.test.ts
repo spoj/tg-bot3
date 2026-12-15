@@ -96,6 +96,11 @@ test("built-in presets build correct fresh and resume launch plans for agy, pi, 
 
   // 4. codex fresh & resume
   const codexFresh = registry.buildLaunch("codex", baseCtx);
+  for (const arg of ["--remote=ws://localhost:5001", "--cloud"]) {
+    const remote = new HarnessRegistry({ harnesses: { codex: { args: [arg] } } });
+    assert.equal(remote.localCodexBin("codex"), undefined);
+    assert.ok(!remote.buildLaunch("codex", baseCtx).argv.some(a => a.includes("tui.terminal_title")));
+  }
   assert.equal(codexFresh.resumeId, undefined);
   assert.equal(codexFresh.discoverResumeId, true);
   assert.deepEqual(codexFresh.argv, [
@@ -104,6 +109,7 @@ test("built-in presets build correct fresh and resume launch plans for agy, pi, 
     "--dangerously-bypass-approvals-and-sandbox",
     "--dangerously-bypass-hook-trust",
     "-c", "check_for_update_on_startup=false",
+    "-c", 'tui.terminal_title=["thread-title"]',
     "-c", `developer_instructions=${tomlString(baseCtx.promptText)}`,
   ]);
 
@@ -229,8 +235,8 @@ test("discoverResumeId uniquely matches agy and codex sessions and refuses ambig
   );
   writeFileSync(
     path.join(dayDir, `rollout-2026-11-24T16-00-01-${otherUuid}.jsonl`),
-    JSON.stringify({ type: "session_meta", payload: { id: otherUuid, cwd: "/home/spoj" } }) + "\n"
-      + JSON.stringify({ type: "response_item", payload: { role: "developer", content: [{ text: "other session" }] } }) + "\n",
+    JSON.stringify({ type: "session_meta", payload: { id: otherUuid, source: { subagent: { thread_spawn: { parent_thread_id: codexUuid } } } } }) + "\n"
+      + JSON.stringify({ type: "response_item", payload: { role: "developer", content: [{ text: formatLaunchMarker("run-codex-1") }] } }) + "\n",
   );
 
   assert.equal(
