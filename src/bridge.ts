@@ -588,11 +588,19 @@ export class Bridge {
       if (binding?.owned && binding.hc) {
         await this.hc.killAndRemove(binding.hc).catch((err) => this.report(err));
       }
-      if (binding) this.record({ unbind: conv });
+      if (binding) {
+        this.record({ unbind: conv });
+        await this.retireOwnedRoute(binding);
+      }
       if (resolved) this.record({ nextHarness: conv, harness: resolved });
       else if (this.pendingHarness.has(key)) this.record({ nextHarness: conv, harness: null });
     });
     return { ok: true, harness: resolved ?? this.defaultHarness };
+  }
+
+  private async retireOwnedRoute(binding: Binding): Promise<void> {
+    if (!binding.owned || !binding.fp.includes("/")) return;
+    await this.endpoints[binding.scope]?.retire(binding.fp);
   }
 
   private isUnbindExpired(binding: Binding, now = Date.now()): boolean {
@@ -627,6 +635,7 @@ export class Bridge {
           await this.hc.killAndRemove(addr);
           if (unbindNow) {
             this.record({ unbind: current.conv });
+            await this.retireOwnedRoute(current);
           } else {
             this.record({ reaped: current.conv, hc: addr, lastActiveMs: current.lastActiveMs });
           }
@@ -634,6 +643,7 @@ export class Bridge {
         }
         if (unbindNow) {
           this.record({ unbind: current.conv });
+          await this.retireOwnedRoute(current);
         }
       });
     }
@@ -1181,10 +1191,12 @@ export class Bridge {
           await this.preserveWhereBeforeReap(binding, binding.hc!);
           await this.hc.killAndRemove(binding.hc!);
           this.record({ unbind: binding.conv });
+          await this.retireOwnedRoute(binding);
           return this.launchOrResume(binding.conv, binding.scope);
         }
       } else {
         this.record({ unbind: binding.conv });
+        await this.retireOwnedRoute(binding);
         return this.launchOrResume(binding.conv, binding.scope);
       }
     }

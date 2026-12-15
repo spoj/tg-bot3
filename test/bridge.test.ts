@@ -1998,3 +1998,43 @@ test("unbindIdleMs lazily forgets stale bindings on arrival and preserves lastAc
   await env2.bridge.reapIdle(b720.lastActiveMs + 25 * 3600_000);
   assert.equal(env2.bridge["bindingOfConv"].has(`${OWNER_CHAT}:720`), false);
 });
+
+test("owned route retirement runs on /new, reapIdle unbind, and lazy unbind without touching bare or independent fps", async (t) => {
+  let seq = 0;
+  const { telegram, hc, bridge, wait, read } = setup(t, {
+    idleMs: 1_000,
+    unbindIdleMs: 10_000,
+    entries: [
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 801 }, fp: "dev0/1111111111111111", scope: "owner", group: "G_OWNER", owned: true, lastActiveMs: Date.now() - 20_000 },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 802 }, fp: "dev0/2222222222222222", scope: "owner", group: "G_OWNER", owned: false, lastActiveMs: Date.now() - 20_000 },
+      { bind: { chat_id: OWNER_CHAT, message_thread_id: 803 }, fp: "legacy_bare_fp", scope: "owner", group: "G_OWNER", owned: true, lastActiveMs: Date.now() - 20_000 },
+    ],
+  });
+  hc.nextFp = () => `dev0/000000000000000${++seq}`;
+
+  // 1. Lazy unbind on message arrival retires owned route 801 and launches fresh route.
+  await telegram.bot.handleUpdate({
+    update_id: 1,
+    message: { message_id: 10, date: 0, chat: chat(OWNER_CHAT), from: user(OWNER_USER), is_topic_message: true, message_thread_id: 801, text: "hi" },
+  } as any);
+  await wait("owner-calls.jsonl", 1);
+  assert.deepEqual(read("owner-retires.jsonl"), [{ address: "dev0/1111111111111111" }]);
+
+  // 2. /new retires the newly bound route.
+  const boundFp = hc.spawns[0]!.fp;
+  const res = await bridge.resetConversation({ chat_id: OWNER_CHAT, message_thread_id: 801 });
+  assert.equal(res.ok, true);
+  assert.deepEqual(read("owner-retires.jsonl"), [
+    { address: "dev0/1111111111111111" },
+    { address: boundFp },
+  ]);
+
+  // 3. reapIdle unbinds expired owned bare fp (803) without calling retire, and spares unowned route (802).
+  await bridge.reapIdle(Date.now());
+  assert.equal(bridge["bindingOfConv"].has(`${OWNER_CHAT}:803`), false);
+  assert.equal(bridge["bindingOfConv"].has(`${OWNER_CHAT}:802`), true);
+  assert.deepEqual(read("owner-retires.jsonl"), [
+    { address: "dev0/1111111111111111" },
+    { address: boundFp },
+  ]);
+});

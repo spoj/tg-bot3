@@ -25,6 +25,9 @@ if (command === "listen") {
     }
     count = events.length;
   }, 10);
+} else if (command === "retire") {
+  appendFileSync(state("retires.jsonl"), JSON.stringify({ address: args[0] }) + "\n");
+  console.log(JSON.stringify({ fp: args[0], retired: true, active: false }));
 } else if (command === "members") {
   const membersFile = state("members.json");
   const members = existsSync(membersFile)

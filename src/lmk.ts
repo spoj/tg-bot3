@@ -168,6 +168,20 @@ export class LmkEndpoint {
     }
   }
 
+  async retire(address: string): Promise<void> {
+    if (!address.includes("/")) return;
+    const ready = await this.ready;
+    if (!ready) return;
+    this.abort.signal.throwIfAborted();
+    try {
+      await run(ready.bin, [...this.shared, "--session", this.session, "retire", address], {
+        env: this.env, signal: this.abort.signal,
+      });
+    } catch {
+      // Best-effort: older 0.29 binaries lack `retire`, and already-retired routes are harmless.
+    }
+  }
+
   async call(args: string[], text?: string): Promise<Json> {
     const ready = await this.ready;
     if (!ready) throw new Error(`letmeknow listener (${this.scope}) has not started`);
