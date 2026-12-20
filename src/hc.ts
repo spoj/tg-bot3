@@ -1,13 +1,8 @@
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, watch } from "node:fs";
-import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-
-export type DeliverMode = "always" | "idle";
 
 export type HcStatus = { state?: string; msg?: string; app?: string };
 
@@ -50,11 +45,6 @@ export type SpawnSpec = {
   name?: string;
   cwd: string;
   labels: Record<string, string>;
-  join: string;
-  readyFile: string;
-  session?: string;
-  lmkHome?: string;
-  deliver?: DeliverMode;
   env?: Record<string, string>;
   argv: string[];
 };
@@ -62,6 +52,7 @@ export type SpawnSpec = {
 export interface HcClient {
   spawn(spec: SpawnSpec): Promise<string>;
   get(address: string): Promise<HcTerminal | null>;
+  send(address: string, text: string, signal: AbortSignal): Promise<void>;
   keys?(address: string, keys: string[], signal: AbortSignal): Promise<void>;
   isReapable(address: string): Promise<boolean>;
   killAndRemove(address: string): Promise<void>;
@@ -95,26 +86,30 @@ function normalizeStatus(raw: unknown): HcStatus | null {
 
 function normalizeLabels(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof v === "string") out[k] = v;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(raw).filter(([, v]) => typeof v === "string"));
 }
 
-function normalizeTerminal(raw: any): HcTerminal {
+type TerminalRow = Record<string, unknown> & Pick<HcTerminal, "address" | "state">;
+
+function isTerminalRow(raw: unknown): raw is TerminalRow {
+  if (!raw || typeof raw !== "object") return false;
+  const { address, state } = raw as Record<string, unknown>;
+  return typeof address === "string" && address.length > 0 && (state === "live" || state === "finished");
+}
+
+function normalizeTerminal(raw: TerminalRow): HcTerminal {
   const labels = normalizeLabels(raw?.labels);
   return {
-    address: String(raw?.address ?? ""),
-    state: raw?.state === "live" ? "live" : "finished",
+    address: raw.address,
+    state: raw.state,
     name: typeof raw?.name === "string" ? raw.name : null,
     title: typeof raw?.title === "string" ? raw.title : undefined,
     turn: typeof raw?.turn === "number" ? raw.turn : undefined,
     where: typeof raw?.where === "string" ? raw.where : labels?.where,
-    parent: raw?.parent ?? null,
-    status: normalizeStatus(raw?.status),
+    parent: typeof raw.parent === "string" ? raw.parent : null,
+    status: normalizeStatus(raw.status),
     labels,
-    argv: Array.isArray(raw?.argv) ? raw.argv.map(String) : undefined,
+    argv: Array.isArray(raw.argv) && raw.argv.every((v) => typeof v === "string") ? raw.argv : undefined,
     pid: typeof raw?.pid === "number" ? raw.pid : undefined,
     created_ms: typeof raw?.created_ms === "number" ? raw.created_ms : undefined,
   };
@@ -125,200 +120,158 @@ export function sanitizeTerminalName(raw: string): string {
   return (cleaned || "tg").slice(0, 32);
 }
 
-// Only pre-label launches need this migration hint. A handover can change
-// the room behind a live terminal while leaving the launch arguments intact.
-function legacyRequestedGroups(argv?: string[]): string[] {
-  if (!argv) return [];
-  const wrapper = argv.slice(0, 2).findIndex(arg => /(?:^|[\\/])hc-lmk(?:-exec)?(?:\.cmd)?$/i.test(arg));
-  if (wrapper < 0) return [];
-  const encoded = argv[wrapper + (argv[wrapper + 1] === "_exec" ? 2 : 1)];
-  if (!encoded?.startsWith("v1:")) return [];
+function hcError(error: unknown): { code?: number; kind?: string; stdout?: string } {
+  const { code, stderr, stdout } = (error ?? {}) as { code?: unknown; stderr?: string; stdout?: string };
+  let kind: string | undefined;
   try {
-    const { join } = JSON.parse(Buffer.from(encoded.slice(3), "base64url").toString("utf8"));
-    return Array.isArray(join) ? join.filter(g => typeof g === "string" && g.length > 0) : [];
+    const raw = JSON.parse(stderr ?? "")?.error?.kind;
+    if (typeof raw === "string") kind = raw;
   } catch {
-    return [];
+    if (stderr?.trim() === "name already exists") kind = "name_taken";
   }
+  return { code: typeof code === "number" ? code : undefined, kind, stdout };
 }
 
-export function conflictingGroup(expected: string, bound?: string, terminal?: HcTerminal | null): string | undefined {
-  const known = [bound, terminal?.labels?.group].filter(Boolean);
-  if (known.length) return known.find(group => group !== expected);
-  const requested = legacyRequestedGroups(terminal?.argv);
-  return requested.includes(expected) ? undefined : requested[0];
+function missing(error: ReturnType<typeof hcError>): boolean {
+  return error.code === 3 || error.kind === "not_found";
 }
 
-// hc-lmk atomically renames its receipt. Keep the polling interval as a
-// fallback on filesystems that drop notifications or cannot be watched.
-function waitForReceiptTick(file: string, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    let watcher: ReturnType<typeof watch> | undefined;
-    const timer = setTimeout(finish, 100);
-    function finish() {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      watcher?.close();
-      if (signal.aborted) reject(signal.reason);
-      else resolve();
-    }
-    signal.addEventListener("abort", finish, { once: true });
-    try {
-      watcher = watch(path.dirname(file), (_, name) => {
-        if ((!name || name === path.basename(file)) && existsSync(file)) finish();
-      });
-      watcher.on("error", () => watcher?.close());
-    } catch {
-      // The timer remains active.
-    }
-    if (existsSync(file)) finish(); // It may have arrived before watch() returned.
-  });
+function finished(error: ReturnType<typeof hcError>): boolean {
+  return error.code === 11 || error.kind === "finished";
 }
 
-type StartupOptions = { stateDir: string; signal: AbortSignal; readyTimeoutMs?: number };
-type StartupReceipt = { fp?: string; groups?: string[]; warnings?: string[]; error?: string };
-
-async function readReceipt(
-  hc: HcClient, addr: string, spec: SpawnSpec, { signal, readyTimeoutMs = 90_000 }: StartupOptions,
-): Promise<StartupReceipt> {
-  const file = spec.readyFile;
-  const deadline = Date.now() + readyTimeoutMs;
-  let checks = 0;
-  while (Date.now() < deadline) {
-    signal.throwIfAborted();
-    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
-    if (++checks % 10 === 0) {
-      const term = await hc.get(addr);
-      if (!term || term.state !== "live") throw new Error(`hc terminal ${addr} exited before letmeknow became ready`);
-    }
-    await waitForReceiptTick(file, signal);
-  }
-  throw new Error(`Timed out waiting for ${spec.labels.harness} ${addr} to join letmeknow group ${spec.join}`);
-}
-
-export async function startHcTerminal(
-  hc: HcClient, spec: Omit<SpawnSpec, "readyFile">, options: StartupOptions,
-): Promise<{ addr: string; fp: string }> {
-  const dir = path.join(options.stateDir, "ready");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const harness = spec.labels.harness;
-  let session = spec.session;
-  while (true) {
-    options.signal.throwIfAborted();
-    const readyFile = path.join(dir, `${randomUUID()}.json`);
-    try {
-      const launch = { ...spec, session, readyFile };
-      const addr = await hc.spawn(launch);
-      let accepted = false;
-      try {
-        const receipt = await readReceipt(hc, addr, launch, options);
-        if (receipt?.error) {
-          // A failed resume before a route opened is safe to retry only
-          // after the original terminal has been successfully removed.
-          if (session && receipt.fp === undefined && typeof receipt.error === "string") {
-            session = undefined;
-            continue;
-          }
-          throw new Error(`${harness} letmeknow startup failed: ${receipt.error}`);
-        }
-        if (typeof receipt?.fp !== "string" || !receipt.fp.trim()) throw new Error(`${harness} readiness receipt missing fp`);
-        if (!Array.isArray(receipt.groups) || !receipt.groups.includes(spec.join)) {
-          const detail = Array.isArray(receipt.warnings) ? receipt.warnings.join("; ") : "";
-          throw new Error(`${harness} ${receipt.fp} did not join group ${spec.join}: ${detail}`);
-        }
-        accepted = true;
-        return { addr, fp: receipt.fp };
-      } finally {
-        if (!accepted) await hc.killAndRemove(addr);
-      }
-    } finally {
-      rmSync(readyFile, { force: true });
-    }
-  }
-}
-
-// hc run can fail after starting a program (e.g. saving its registry).
-// Only a definite name collision means no terminal started.
-function nameTaken(error: unknown): boolean {
-  const { stderr, stdout } = error as { stderr?: string; stdout?: string };
-  if (!stderr || stdout?.trim()) return false;
-  if (stderr.trim() === "name already exists") return true;
-  try {
-    return JSON.parse(stderr)?.error?.kind === "name_taken";
-  } catch {
-    return false;
-  }
-}
+const COMMAND_TIMEOUT_MS = 30_000;
+const READY_TIMEOUT_MS = 90_000;
+const PLAIN_PROGRAM_GRACE_MS = 5_000;
+const NO_TERMINAL = "The hc terminal is no longer running.";
+const BLOCKED_TERMINAL = "The hc terminal is blocked. Resolve its dialog before sending.";
 
 export class Hc implements HcClient {
   private readonly command: string;
-  private readonly hcLmk: string;
 
-  constructor(command = "hc", hcLmk = "hc-lmk") {
+  constructor(command = "hc") {
     this.command = command;
-    this.hcLmk = hcLmk;
   }
 
   async spawn(spec: SpawnSpec): Promise<string> {
-    const base = [
-      "--bg",
-      "--json",
-      "--no-parent",
-      "--outlive-parent",
-      "--no-notify",
+    if (!spec.argv[0]) throw new Error("No program configured for the hc terminal.");
+    const args = [
+      "run", "--bg", "--json", "--no-parent", "--outlive-parent", "--no-notify",
       "--cwd", spec.cwd,
-      "--join", spec.join,
-      "--attach", "",
-      "--ready-file", spec.readyFile,
-      "--deliver", spec.deliver ?? "always",
     ];
-    base.push("--keep-route");
-    if (spec.lmkHome) base.push("--lmk-home", spec.lmkHome);
-    if (spec.session) base.push("--session", spec.session);
-    if (this.command !== "hc") base.push("--hc", this.command);
-    for (const [k, v] of Object.entries(spec.labels)) base.push("--label", `${k}=${v}`);
-    const envPairs = Object.entries(spec.env ?? {}).map(([k, v]) => `${k}=${v}`);
-    const tail = envPairs.length ? ["--", "env", ...envPairs, ...spec.argv] : ["--", ...spec.argv];
-    const runWith = async (name?: string): Promise<string> => {
-      const args = [...base, ...(name ? ["--name", sanitizeTerminalName(name)] : []), ...tail];
-      const { stdout } = await exec(this.hcLmk, args);
-      const parsed = JSON.parse(stdout) as { address?: string };
-      if (typeof parsed?.address !== "string" || !parsed.address.trim()) {
-        throw new Error(`${this.hcLmk} did not return an address: ${stdout.trim()}`);
-      }
-      return parsed.address;
+    for (const [k, v] of Object.entries(spec.labels)) args.push("--label", `${k}=${v}`);
+    // A separate env executable avoids shells (including hc's single-string
+    // command form) and passes launch environment to the terminal, not the CLI.
+    const env = Object.entries(spec.env ?? {}).map(([k, v]) => `${k}=${v}`);
+    const run = async (name?: string) => {
+      const named = name ? ["--name", sanitizeTerminalName(name)] : [];
+      const { stdout } = await exec(this.command, [...args, ...named, "--", "env", ...env, ...spec.argv],
+        { timeout: COMMAND_TIMEOUT_MS });
+      const parsed = JSON.parse(stdout);
+      if (typeof parsed?.address !== "string" || !parsed.address.trim()) throw new Error();
+      return parsed.address as string;
     };
     try {
-      return await runWith(spec.name);
-    } catch (error) {
-      if (!spec.name || !nameTaken(error)) throw error;
-      return runWith(undefined);
+      try {
+        return await run(spec.name);
+      } catch (error) {
+        const { kind, stdout } = hcError(error);
+        // A failed run can still have started the program. Only a confirmed
+        // name collision permits another launch.
+        if (!spec.name || kind !== "name_taken" || stdout?.trim()) throw error;
+        return await run();
+      }
+    } catch {
+      throw new Error("Could not confirm the hc terminal launch.");
     }
   }
 
-  async get(address: string): Promise<HcTerminal | null> {
+  async get(address: string, signal?: AbortSignal): Promise<HcTerminal | null> {
     try {
-      const { stdout } = await exec(this.command, ["get", "--json", address]);
-      return normalizeTerminal(JSON.parse(stdout));
-    } catch (error: any) {
-      if (error?.code === 3 || /not_found/.test(String(error?.stderr ?? error?.stdout ?? ""))) return null;
-      throw error;
+      const { stdout } = await exec(this.command, ["get", "--json", "--", address],
+        { signal, timeout: COMMAND_TIMEOUT_MS });
+      const terminal: unknown = JSON.parse(stdout);
+      if (!isTerminalRow(terminal)) throw new Error();
+      return normalizeTerminal(terminal);
+    } catch (error) {
+      if (missing(hcError(error))) return null;
+      if (signal?.aborted) throw new DOMException("hc terminal check cancelled.", "AbortError");
+      throw new Error("Could not check the hc terminal.");
     }
+  }
+
+  async send(address: string, text: string, signal: AbortSignal): Promise<void> {
+    await this.waitForInput(address, signal);
+    // Never replay a send: aborts, timeouts, and invalid responses can all
+    // occur after the terminal has received the text.
+    if (signal.aborted) throw new DOMException("hc send cancelled before delivery.", "AbortError");
+    try {
+      const { stdout } = await exec(this.command, ["send", "--json", "--", address, text],
+        { signal, timeout: 90_000 });
+      const result = JSON.parse(stdout);
+      if (!Number.isSafeInteger(result?.turn) || result.turn < 0) throw new Error();
+    } catch (error) {
+      const detail = hcError(error);
+      if (missing(detail) || finished(detail)) throw new Error(NO_TERMINAL);
+      if (detail.code === 9 || detail.kind === "blocked") throw new Error(BLOCKED_TERMINAL);
+      throw new Error("Could not confirm hc delivery. Check the terminal before retrying.");
+    }
+  }
+
+  private async waitForInput(address: string, signal: AbortSignal): Promise<void> {
+    const terminal = await this.get(address, signal);
+    if (!terminal || terminal.state !== "live") throw new Error(NO_TERMINAL);
+    let status = extractStatusState(terminal.status);
+    const strict = terminal.labels?.["status-reporting"] === "1";
+    const bootDeadline = Math.min(Date.now(), terminal.created_ms ?? Date.now())
+      + (strict ? READY_TIMEOUT_MS : PLAIN_PROGRAM_GRACE_MS);
+
+    // A known status (including working) doesn't need a wait. hc wait wakes
+    // promptly on idle/blocked/exit; its short check-ins also surface working.
+    while (!status) {
+      const remaining = bootDeadline - Date.now();
+      if (remaining <= 0) {
+        if (strict) throw new Error("The hc terminal did not report readiness; message was not sent.");
+        return;
+      }
+      let check;
+      try {
+        const timeout = String(Math.min(1, remaining / 1000));
+        const { stdout } = await exec(this.command, ["wait", "--json", "--timeout", timeout, "--", address],
+          { signal, timeout: COMMAND_TIMEOUT_MS });
+        check = JSON.parse(stdout);
+        if (check?.terminal !== terminal.address) throw new Error();
+      } catch (error) {
+        const detail = hcError(error);
+        if (missing(detail) || finished(detail)) throw new Error(NO_TERMINAL);
+        if (signal.aborted) throw new DOMException("hc send cancelled before delivery.", "AbortError");
+        throw new Error("Could not check hc readiness; message was not sent.");
+      }
+      if (check.reason === "exit") throw new Error(NO_TERMINAL);
+      status = extractStatusState(check.status);
+      if (!status && check.reason !== "timeout") {
+        throw new Error("hc readiness check interrupted; message was not sent.");
+      }
+    }
+    if (status === "blocked") throw new Error(BLOCKED_TERMINAL);
   }
 
   async keys(address: string, keys: string[], signal: AbortSignal): Promise<void> {
-    await exec(this.command, ["keys", "--json", "--", address, ...keys], { signal, timeout: 5_000 });
+    try {
+      await exec(this.command, ["keys", "--json", "--", address, ...keys], { signal, timeout: 5_000 });
+    } catch {
+      throw new Error("Could not confirm hc key delivery.");
+    }
   }
 
   async label(address: string, labels: Record<string, string>): Promise<void> {
     const pairs = Object.entries(labels).map(([k, v]) => `${k}=${v}`);
     if (!pairs.length) return;
     try {
-      await exec(this.command, ["label", "--json", address, ...pairs]);
-    } catch (error: any) {
-      const msg = String(error?.stderr ?? error?.stdout ?? "");
-      if (error?.code === 3 || error?.code === 11 || /not_found|finished/.test(msg)) return;
-      throw error;
+      await exec(this.command, ["label", "--json", address, ...pairs], { timeout: COMMAND_TIMEOUT_MS });
+    } catch (error) {
+      const detail = hcError(error);
+      if (!missing(detail) && !finished(detail)) throw new Error("Could not label the hc terminal.");
     }
   }
 
@@ -330,36 +283,53 @@ export class Hc implements HcClient {
     const labels = term.labels ?? {};
     if (labels.hold && labels.hold !== "0" && labels.hold !== "false") return false;
     if (Number(labels.monitors ?? 0) > 0) return false;
-    const { stdout } = await exec(this.command, ["ls", "--json"]);
-    const data = JSON.parse(stdout || "{}") as { terminals?: HcTerminal[] };
-    for (const other of data.terminals ?? []) {
-      if (other.address === address || other.state !== "live") continue;
-      if (other.parent === address) return false;
-    }
-    return true;
+    return !await this.hasLiveChildren(term.address);
+  }
+
+  private hasLiveChildren(address: string): Promise<boolean> {
+    // Compact ls rows aren't authoritative parent records. Ask the core for
+    // a full snapshot filtered on its actual parent/child relation.
+    return new Promise<boolean>((resolve, reject) => {
+      const deadline = setTimeout(() => finish(), 5_000);
+      const sub = this.watch(["events", "--json", "--children-of", address], (event) => {
+        if (event.type === "snapshot") finish(event.terminals.some((child) => child.state === "live"));
+      }, { onError: () => finish() });
+      function finish(live?: boolean) {
+        clearTimeout(deadline);
+        Promise.resolve(sub.close()).then(() => {
+          if (live !== undefined) resolve(live);
+          else reject(new Error("Could not check for live hc children."));
+        }, reject);
+      }
+    });
   }
 
   async killAndRemove(address: string): Promise<void> {
     try {
-      await exec(this.command, ["kill", "--json", address]);
-    } catch (error: any) {
-      const msg = String(error?.stderr ?? error?.stdout ?? "");
-      if (error?.code !== 3 && error?.code !== 11 && !/not_found|finished/.test(msg)) throw error;
+      await exec(this.command, ["kill", "--json", "--", address], { timeout: COMMAND_TIMEOUT_MS });
+    } catch (error) {
+      const detail = hcError(error);
+      if (!missing(detail) && !finished(detail)) throw new Error("Could not stop the hc terminal.");
     }
     try {
-      await exec(this.command, ["rm", "--json", address]);
-    } catch (error: any) {
-      const msg = String(error?.stderr ?? error?.stdout ?? "");
-      if (error?.code !== 3 && !/not_found/.test(msg)) throw error;
+      await exec(this.command, ["rm", "--json", "--", address], { timeout: COMMAND_TIMEOUT_MS });
+    } catch (error) {
+      if (!missing(hcError(error))) throw new Error("Could not remove the hc terminal.");
     }
   }
 
   async listLive(labels?: Record<string, string>, signal?: AbortSignal): Promise<HcTerminal[]> {
     const args = ["ls", "--json"];
     for (const [k, v] of Object.entries(labels ?? {})) args.push("--label", `${k}=${v}`);
-    const { stdout } = await exec(this.command, args, { signal });
-    const data = JSON.parse(stdout || "{}") as { terminals?: unknown[] };
-    return (data.terminals ?? []).map(normalizeTerminal).filter((t) => Boolean(t.address));
+    try {
+      const { stdout } = await exec(this.command, args, { signal, timeout: COMMAND_TIMEOUT_MS });
+      const { terminals } = JSON.parse(stdout);
+      if (!Array.isArray(terminals) || !terminals.every(isTerminalRow)) throw new Error();
+      return terminals.map(normalizeTerminal).filter((t) => t.state === "live");
+    } catch {
+      if (signal?.aborted) throw new DOMException("hc listing cancelled.", "AbortError");
+      throw new Error("Could not list the hc terminals.");
+    }
   }
 
   watchEvents(
@@ -369,6 +339,10 @@ export class Hc implements HcClient {
   ): HcEventSubscription {
     const args = ["events", "--json"];
     for (const [k, v] of Object.entries(labels ?? {})) args.push("--label", `${k}=${v}`);
+    return this.watch(args, onEvent, options);
+  }
+
+  private watch(args: string[], onEvent: (event: HcWatchEvent) => void, options: HcWatchOptions): HcEventSubscription {
     const baseBackoffMs = options.reconnectBaseMs ?? 500;
     const maxBackoffMs = options.reconnectMaxMs ?? 5_000;
 
@@ -391,26 +365,16 @@ export class Hc implements HcClient {
       }
       if (!msg || typeof msg !== "object") return false;
 
-      // Initial snapshot line: {"channel":null,"seq":...,"terminals":[...]}
-      if (Array.isArray(msg.terminals)) {
-        if (typeof msg.seq === "number") state.snapshotSeq = msg.seq;
-        onEvent({
-          type: "snapshot",
-          terminals: msg.terminals.map(normalizeTerminal).filter((t: HcTerminal) => Boolean(t.address)),
-        });
+      // Initial snapshot and missed-event resync carry full records. Never
+      // turn a malformed snapshot into an authoritative empty set.
+      const snapshot = msg.method === "missed" ? msg.params : msg;
+      if (Array.isArray(snapshot?.terminals) && snapshot.terminals.every(isTerminalRow)) {
+        if (typeof snapshot.seq === "number") state.snapshotSeq = snapshot.seq;
+        onEvent({ type: "snapshot", terminals: snapshot.terminals.map(normalizeTerminal) });
         return true;
       }
-
       if (msg.method === "missed") {
-        if (Array.isArray(msg.params?.terminals)) {
-          if (typeof msg.params.seq === "number") state.snapshotSeq = msg.params.seq;
-          onEvent({
-            type: "snapshot",
-            terminals: msg.params.terminals.map(normalizeTerminal).filter((t: HcTerminal) => Boolean(t.address)),
-          });
-        } else {
-          onEvent({ type: "missed" });
-        }
+        onEvent({ type: "missed" });
         return true;
       }
 
@@ -433,7 +397,7 @@ export class Hc implements HcClient {
             if (params.data?.state === "finished") {
               onEvent({ type: "ended", address });
             } else {
-              onEvent({ type: "created", terminal: normalizeTerminal({ ...params.data, address }) });
+              onEvent({ type: "created", terminal: normalizeTerminal({ ...params.data, address, state: "live" }) });
             }
             return true;
           case "labels":
@@ -457,16 +421,11 @@ export class Hc implements HcClient {
       if (closed || options.signal?.aborted) return;
       const proc = spawn(this.command, args, {
         detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "ignore"],
       });
       child = proc;
       const streamState: { snapshotSeq?: number } = {};
-      let stderrBuf = "";
       let ended = false;
-
-      proc.stderr?.on("data", (chunk) => {
-        stderrBuf = (stderrBuf + String(chunk)).slice(-2_000);
-      });
 
       const iface = createInterface({ input: proc.stdout! });
       rl = iface;
@@ -484,9 +443,10 @@ export class Hc implements HcClient {
           if (child === proc) child = undefined;
           resolve();
           if (closed || options.signal?.aborted) return;
-          const detail = stderrBuf.trim();
-          options.onError?.(new Error(`hc events exited (${reason ?? "unknown"})${detail ? `: ${detail}` : ""}`));
+          options.onError?.(new Error(`hc events exited (${reason ?? "unknown"}).`));
+          if (closed || options.signal?.aborted) return;
           onEvent({ type: "disconnected" });
+          if (closed || options.signal?.aborted) return;
           const delay = Math.min(maxBackoffMs, baseBackoffMs * 2 ** Math.min(attempts, 10));
           attempts += 1;
           reconnectTimer = setTimeout(() => {
@@ -495,7 +455,7 @@ export class Hc implements HcClient {
           }, delay);
           reconnectTimer.unref();
         };
-        proc.once("error", (err) => finish(err.message));
+        proc.once("error", () => finish("could not start"));
         proc.once("close", (code, sig) => finish(String(code ?? sig ?? "closed")));
       });
     };
@@ -519,7 +479,6 @@ export class Hc implements HcClient {
       closing = (async () => {
         if (proc?.pid) {
           proc.stdout?.destroy();
-          proc.stderr?.destroy();
           const killProc = (sig: NodeJS.Signals) => {
             try {
               if (process.platform !== "win32") process.kill(-proc.pid!, sig);
