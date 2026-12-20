@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { HcClient } from "./hc.ts";
+import type { HcClient, HcTerminal } from "./hc.ts";
 
 const THREAD_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
@@ -9,6 +9,7 @@ const THREAD_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 // loses model defaults. Only the live TUI can name it before the first turn.
 export async function nameFreshCodex(
   hc: Pick<HcClient, "get" | "keys">, addr: string, topic: number, signal: AbortSignal,
+  controls: (term: HcTerminal) => boolean,
 ): Promise<{ threadId: string; name: string }> {
   if (!hc.keys || !Number.isSafeInteger(topic)) throw new Error("Codex launch needs hc keys and a numeric topic");
   const name = `tg ${topic}`;
@@ -17,7 +18,7 @@ export async function nameFreshCodex(
   while (Date.now() < deadline) {
     signal.throwIfAborted();
     const term = await hc.get(addr);
-    if (term?.state !== "live" || term.status?.state === "blocked" || term.turn) break;
+    if (term?.state !== "live" || !controls(term) || term.status?.state === "blocked" || term.turn) break;
     if (term.status?.app === "codex" && term.status.state === "idle" && term.turn === 0) {
       if (threadId && term.title === name) return { threadId, name };
       if (!threadId && term.title && THREAD_ID.test(term.title)) {

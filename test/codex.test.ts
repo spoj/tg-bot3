@@ -24,11 +24,12 @@ test("only a fresh idle Codex receives the numeric rename, once, before confirma
     },
   };
   const signal = new AbortController().signal;
-  assert.deepEqual(await nameFreshCodex(hc, "t1", -123, signal), { threadId, name: "tg -123" });
+  assert.deepEqual(await nameFreshCodex(hc, "t1", -123, signal, () => true), { threadId, name: "tg -123" });
   assert.deepEqual(calls, [["t1", ..."/rename", "space", "t", "g", "space", ..."-123", "enter"]]);
-  snapshots.push({ ...idle, turn: 1 });
-  await assert.rejects(nameFreshCodex(hc, "t1", -123, signal), /initial Codex title/);
-  await assert.rejects(nameFreshCodex(hc, "t1", NaN, signal), /numeric topic/);
+  snapshots.push({ ...idle, turn: 1 }, idle);
+  await assert.rejects(nameFreshCodex(hc, "t1", -123, signal, () => true), /initial Codex title/);
+  await assert.rejects(nameFreshCodex(hc, "t1", -123, signal, () => false), /initial Codex title/);
+  await assert.rejects(nameFreshCodex(hc, "t1", NaN, signal, () => true), /numeric topic/);
   assert.equal(calls.length, 1);
 });
 

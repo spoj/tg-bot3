@@ -79,7 +79,7 @@ else throw new Error("unexpected command");
   await hc.send("t_working", prompt, signal);
   await hc.send("t_custom", prompt, signal);
   const args = calls();
-  assert.deepEqual(args.map(call => call[0]), ["get", "wait", "send", "get", "send", "get", "send"]);
+  assert.deepEqual(args.map(call => call[0]), ["get", "wait", "get", "send", "get", "send", "get", "get", "send"]);
   assert.deepEqual(args[1], ["wait", "--json", "--timeout", "1", "--", "t_booting"]);
   for (const address of ["t_booting", "t_working", "t_custom"]) {
     assert.deepEqual(args.find(a => a[0] === "send" && a[3] === address), ["send", "--json", "--", address, prompt]);

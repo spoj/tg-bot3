@@ -18,6 +18,7 @@ type Config = {
   agy?: string;
   hc?: string;
   owner?: OwnerConfig;
+  ownerOnly?: boolean;
   idleMs?: number;
   unbindIdleMs?: number;
   idleCommand?: string[];
@@ -42,6 +43,9 @@ if ((config.owner !== undefined || config.lmk !== undefined)
     && (!Number.isSafeInteger(owner?.chat) || !Number.isSafeInteger(owner?.user))) {
   console.error("config.json owner must contain numeric chat and user IDs");
   process.exit(1);
+}
+if (config.ownerOnly !== undefined && (typeof config.ownerOnly !== "boolean" || (config.ownerOnly && !owner))) {
+  throw new Error("ownerOnly must be a boolean and requires an owner when enabled");
 }
 if (config.unbindIdleMs !== undefined && (typeof config.unbindIdleMs !== "number" || !Number.isFinite(config.unbindIdleMs) || config.unbindIdleMs < 0)) {
   console.error(`config.json unbindIdleMs must be a non-negative finite number`);
@@ -80,7 +84,7 @@ const telegram = new Telegram({
 bridge = new Bridge(
   {
     owner,
-    ownerOnly: !config.owner && !!config.lmk && !config.lmk.local,
+    ownerOnly: config.ownerOnly ?? (!!config.lmk && !config.lmk.local),
     cwd,
     harness: config.harness,
     harnesses: config.harnesses,

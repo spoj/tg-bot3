@@ -6,7 +6,7 @@ import { nameFreshCodex, type CodexThreadNamer } from "./codex.ts";
 import {
   discoverResumeId, formatLaunchMarker, HarnessRegistry, sanitizeConvFilename, type HarnessConfigMap,
 } from "./harnesses.ts";
-import type { HcClient, HcTerminal } from "./hc.ts";
+import { idleAndUnheld, type HcClient, type HcTerminal } from "./hc.ts";
 import { reply, type ReplyParams } from "./reply.ts";
 import { Sessions, writePrivate, type Pending, type Session, type Topic } from "./state.ts";
 import type { ResetResult, Telegram } from "./telegram.ts";
@@ -169,24 +169,28 @@ export class Bridge {
   private async deliver(item: Pending): Promise<void> {
     if (!this.started || !this.state.pending[item.seq]) return;
     const topic = this.state.topic(item.conv);
-    let attempted = false;
     try {
       const addr = await this.ensureTerminal(topic);
       if (!this.started) return;
       // Keep even slash commands and embedded control characters inside JSON.
       const input = Buffer.byteLength(item.payload) <= 64 * 1024
         ? item.payload : `Read the full update at seq ${item.seq} in ${path.join(this.dir, "timeline.jsonl")}.`;
-      attempted = true;
-      await this.hc.send(addr, `[Telegram] ${input}`, this.abort.signal);
+      await this.hc.send(addr, `[Telegram] ${input}`, this.abort.signal, term => {
+        if (!controls(this.config.botLabel, topic, term)) throw new Error("Terminal ownership changed before delivery.");
+        // After dispatch a crash leaves delivery ambiguous. Consume immediately
+        // before the send, not during the (potentially long) readiness wait.
+        delete this.state.pending[item.seq];
+        this.state.save();
+      });
       topic.session!.lastActiveMs = Date.now();
     } catch (error) {
-      if (!this.started && !attempted) return;
+      if (!this.started && this.state.pending[item.seq]) return;
       report(error);
       // A failed send may already have reached the TUI. Never retry it blindly.
       const reason = error instanceof Error ? error.message : "Unknown error";
       void this.notify(item.conv, item.messageId, `Telegram delivery failed: ${reason.slice(0, 500)}`).catch(report);
     } finally {
-      if (this.started || attempted) {
+      if (this.started || !this.state.pending[item.seq]) {
         delete this.state.pending[item.seq];
         this.state.save();
       }
@@ -254,7 +258,11 @@ export class Bridge {
     const session = topic.session!;
     if (term && !await this.hc.isReapable(term.address)) return false;
     if (!forget) this.discover(session);
-    if (term) await this.hc.killAndRemove(term.address);
+    if (term) {
+      // Checking for children and discovering a transcript both take time.
+      if (!idleAndUnheld(await this.live(topic))) return false;
+      await this.hc.killAndRemove(term.address);
+    }
     this.clearSession(topic);
     if (!forget) topic.session = { ...session, hc: undefined };
     this.state.save();
@@ -380,7 +388,8 @@ Bot state: ${this.dir} (timeline.jsonl, attachments/, allowed.json, AGENTS.md).
     let codexName: string | undefined;
     if (!session.resumeId && this.config.nameCodexThread && this.harnesses.localCodexBin(harness)) {
       try {
-        const fresh = await nameFreshCodex(this.hc, addr, conv.message_thread_id ?? conv.chat_id, this.abort.signal);
+        const fresh = await nameFreshCodex(this.hc, addr, conv.message_thread_id ?? conv.chat_id,
+          this.abort.signal, term => controls(this.config.botLabel, topic, term));
         session.resumeId = fresh.threadId;
         codexName = fresh.name;
       } catch (error) {

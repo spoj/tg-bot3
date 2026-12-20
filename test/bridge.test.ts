@@ -39,7 +39,10 @@ class FakeHc implements HcClient {
   }
 
   async get(address: string) { return this.terminals.get(address) ?? null; }
-  async send(address: string, text: string) { this.inputs.push({ address, text }); }
+  async send(address: string, text: string, _signal: AbortSignal, beforeSend: (term: HcTerminal) => void) {
+    beforeSend(this.terminals.get(address)!);
+    this.inputs.push({ address, text });
+  }
   async keys(address: string, keys: string[]) {
     this.keysSent.push(keys);
     this.terminals.get(address)!.title = keys.slice(8, -1).map(k => k === "space" ? " " : k).join("");
@@ -400,6 +403,44 @@ test("cutover never sends to the previous wrapper or resumes a busy session twic
   assert.equal(e.hc.spawns[0].argv[2], "old");
 });
 
+test("shutdown during readiness leaves unsent input queued for the same terminal", async t => {
+  const e = setup(t);
+  const booting = Promise.withResolvers<void>();
+  const send = e.hc.send.bind(e.hc);
+  e.hc.send = async (_address, _text, signal) => {
+    booting.resolve();
+    await sleep(10_000, undefined, { signal });
+  };
+  await e.update({ text: "pending" });
+  await booting.promise;
+  await e.bridge.stop();
+  assert.equal(Object.keys(e.state().pending).length, 1);
+  e.hc.send = send;
+  await e.restart();
+  assert.equal(e.hc.spawns.length, 1);
+  assert.equal(e.hc.update(0).message.text, "pending");
+  assert.deepEqual(e.state().pending, {});
+});
+
+test("ownership changes during startup and child checks cancel send and reap", async t => {
+  t.mock.method(console, "error", () => {});
+  const e = setup(t);
+  const send = e.hc.send.bind(e.hc);
+  e.hc.send = async (...args) => {
+    await e.hc.label(args[0], { run: "different" });
+    return send(...args);
+  };
+  await e.say("do not deliver");
+  assert.equal(e.hc.inputs.length, 0);
+  await e.hc.label("t1", { run: e.hc.spawns[0].labels.run });
+  e.hc.isReapable = async address => {
+    await e.hc.label(address, { bot: "other" });
+    return true;
+  };
+  await e.bridge.reapIdle(Date.now() + 2_000);
+  assert.deepEqual(e.hc.killed, []);
+});
+
 test("restart resumes queued delivery but never retries an ambiguous send", async t => {
   t.mock.method(console, "error", () => {});
   const e = setup(t);
@@ -407,7 +448,12 @@ test("restart resumes queued delivery but never retries an ambiguous send", asyn
   await e.update({ text: "queued" });
   assert.deepEqual(e.hc.inputs, []);
   let attempts = 0;
-  e.hc.send = async () => { attempts++; throw new Error("Cannot confirm delivery"); };
+  e.hc.send = async (address, _text, _signal, beforeSend) => {
+    beforeSend(e.hc.terminals.get(address)!);
+    assert.deepEqual(e.state().pending, {});
+    attempts++;
+    throw new Error("Cannot confirm delivery");
+  };
   await e.restart();
   assert.equal(attempts, 1);
   assert.match(e.requests[0][1].text, /Cannot confirm delivery/);

@@ -52,7 +52,7 @@ export type SpawnSpec = {
 export interface HcClient {
   spawn(spec: SpawnSpec): Promise<string>;
   get(address: string): Promise<HcTerminal | null>;
-  send(address: string, text: string, signal: AbortSignal): Promise<void>;
+  send(address: string, text: string, signal: AbortSignal, beforeSend: (term: HcTerminal) => void): Promise<void>;
   keys?(address: string, keys: string[], signal: AbortSignal): Promise<void>;
   isReapable(address: string): Promise<boolean>;
   killAndRemove(address: string): Promise<void>;
@@ -146,6 +146,14 @@ const PLAIN_PROGRAM_GRACE_MS = 5_000;
 const NO_TERMINAL = "The hc terminal is no longer running.";
 const BLOCKED_TERMINAL = "The hc terminal is blocked. Resolve its dialog before sending.";
 
+export function idleAndUnheld(term?: HcTerminal | null): term is HcTerminal {
+  if (term?.state !== "live") return false;
+  const status = term.status?.state;
+  if (status !== "idle" && status !== "done") return false;
+  const { hold, monitors } = term.labels ?? {};
+  return (!hold || hold === "0" || hold === "false") && Number(monitors ?? 0) === 0;
+}
+
 export class Hc implements HcClient {
   private readonly command: string;
 
@@ -200,11 +208,12 @@ export class Hc implements HcClient {
     }
   }
 
-  async send(address: string, text: string, signal: AbortSignal): Promise<void> {
-    await this.waitForInput(address, signal);
+  async send(address: string, text: string, signal: AbortSignal, beforeSend?: (term: HcTerminal) => void): Promise<void> {
+    const term = await this.waitForInput(address, signal);
     // Never replay a send: aborts, timeouts, and invalid responses can all
     // occur after the terminal has received the text.
     if (signal.aborted) throw new DOMException("hc send cancelled before delivery.", "AbortError");
+    beforeSend?.(term);
     try {
       const { stdout } = await exec(this.command, ["send", "--json", "--", address, text],
         { signal, timeout: 90_000 });
@@ -218,10 +227,12 @@ export class Hc implements HcClient {
     }
   }
 
-  private async waitForInput(address: string, signal: AbortSignal): Promise<void> {
+  private async waitForInput(address: string, signal: AbortSignal): Promise<HcTerminal> {
     const terminal = await this.get(address, signal);
     if (!terminal || terminal.state !== "live") throw new Error(NO_TERMINAL);
     let status = extractStatusState(terminal.status);
+    if (status === "blocked") throw new Error(BLOCKED_TERMINAL);
+    if (status) return terminal;
     const strict = terminal.labels?.["status-reporting"] === "1";
     const bootDeadline = Math.min(Date.now(), terminal.created_ms ?? Date.now())
       + (strict ? READY_TIMEOUT_MS : PLAIN_PROGRAM_GRACE_MS);
@@ -232,7 +243,7 @@ export class Hc implements HcClient {
       const remaining = bootDeadline - Date.now();
       if (remaining <= 0) {
         if (strict) throw new Error("The hc terminal did not report readiness; message was not sent.");
-        return;
+        break;
       }
       let check;
       try {
@@ -254,6 +265,11 @@ export class Hc implements HcClient {
       }
     }
     if (status === "blocked") throw new Error(BLOCKED_TERMINAL);
+    // No authorization decision made before a boot wait is still current.
+    const fresh = await this.get(address, signal);
+    if (fresh?.state !== "live") throw new Error(NO_TERMINAL);
+    if (fresh.status?.state === "blocked") throw new Error(BLOCKED_TERMINAL);
+    return fresh;
   }
 
   async keys(address: string, keys: string[], signal: AbortSignal): Promise<void> {
@@ -277,13 +293,7 @@ export class Hc implements HcClient {
 
   async isReapable(address: string): Promise<boolean> {
     const term = await this.get(address);
-    if (!term || term.state !== "live") return false;
-    const status = term.status?.state;
-    if (status !== "idle" && status !== "done") return false;
-    const labels = term.labels ?? {};
-    if (labels.hold && labels.hold !== "0" && labels.hold !== "false") return false;
-    if (Number(labels.monitors ?? 0) > 0) return false;
-    return !await this.hasLiveChildren(term.address);
+    return idleAndUnheld(term) && !await this.hasLiveChildren(term.address);
   }
 
   private hasLiveChildren(address: string): Promise<boolean> {
