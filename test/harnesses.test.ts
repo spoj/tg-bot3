@@ -30,10 +30,9 @@ test("built-in presets build correct fresh and resume launch plans for agy, pi, 
 
   const baseCtx = {
     convKey: "10:77",
-    promptText: '## Telegram conversation (10:77)\nUse "lmk" carefully.',
+    promptText: '## Telegram conversation (10:77)\nUse "$TG" to reply.',
     promptFile: "/tmp/state/prompts/10_77.md",
     agentsMdPath: "/tmp/state/AGENTS.md",
-    bridgeSession: "owner_fp",
     launchId: "launch-abc",
   };
 
@@ -46,10 +45,10 @@ test("built-in presets build correct fresh and resume launch plans for agy, pi, 
   assert.equal(agyFresh.argv[1], "--dangerously-skip-permissions");
   assert.equal(agyFresh.argv[2], "-i");
   assert.match(agyFresh.argv[3]!, /tg-bot3-run:launch-abc/);
-  assert.match(agyFresh.argv[3]!, /lmk send --to owner_fp -/);
+  assert.match(agyFresh.argv[3]!, /"\$TG" -/);
+  assert.equal(agyFresh.env?.AGY_CLI_OSC7501, "on");
   assert.match(agyFresh.argv[3]!, /\/tmp\/state\/prompts\/10_77\.md/);
   assert.match(agyFresh.argv[3]!, /\/tmp\/state\/AGENTS\.md/);
-  assert.doesNotMatch(agyFresh.argv[3]!, /agy-letmeknow/);
 
   const agyResume = registry.buildLaunch("agy", { ...baseCtx, resumeId: "conv-123" });
   assert.equal(agyResume.resumeId, "conv-123");
@@ -134,7 +133,6 @@ test("HarnessRegistry supports legacy agy override, per-harness bin/args, custom
     convKey: "1:0",
     promptText: "hi",
     promptFile: "/tmp/p.md",
-    bridgeSession: "s",
     launchId: "l1",
   });
   assert.equal(planLegacy.argv[0], "/opt/bin/agy-legacy");
@@ -156,7 +154,6 @@ test("HarnessRegistry supports legacy agy override, per-harness bin/args, custom
     convKey: "1:0",
     promptText: "hi",
     promptFile: "/tmp/p.md",
-    bridgeSession: "s",
     launchId: "l2",
   });
   assert.deepEqual(agyPlan.argv.slice(0, 4), ["/custom/agy", "--dangerously-skip-permissions", "--effort", "high"]);
@@ -165,7 +162,6 @@ test("HarnessRegistry supports legacy agy override, per-harness bin/args, custom
     convKey: "1:0",
     promptText: "hi",
     promptFile: "/tmp/p.md",
-    bridgeSession: "s",
     launchId: "l3",
     resumeId: "01a1e824-d3dc-7281-9964-da9d356a08ac",
   });
@@ -175,7 +171,6 @@ test("HarnessRegistry supports legacy agy override, per-harness bin/args, custom
     convKey: "1:0",
     promptText: "hi",
     promptFile: "/tmp/p.md",
-    bridgeSession: "s",
     launchId: "l4",
   });
   assert.deepEqual(customPlan.argv, ["/usr/local/bin/my-agent", "--mode", "tg"]);
@@ -247,76 +242,6 @@ test("discoverResumeId uniquely matches agy and codex sessions and refuses ambig
     discoverResumeId({ preset: "codex", launchId: "run-codex-missing", launchedAtMs: now, codexSessionsDir: codexDir, nowMs: now }),
     undefined,
   );
-});
-
-test("Hc.spawn calls hc-lmk with required flags, env wrapper, saved session, and name-collision fallback", async (t) => {
-  const dir = mkdtempSync(path.join(tmpdir(), "tg-bot3-hc-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  const logPath = path.join(dir, "calls.jsonl");
-  const fakeHcLmk = path.join(dir, "fake-hc-lmk");
-  writeFileSync(
-    fakeHcLmk,
-    `#!/usr/bin/env node
-import { appendFileSync } from "node:fs";
-const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
-if (args.includes("--name") && args[args.indexOf("--name") + 1] === "collide-name") {
-  process.stderr.write("name already exists\\n");
-  process.exit(1);
-}
-console.log(JSON.stringify({ address: "t99" }));
-`,
-  );
-  chmodSync(fakeHcLmk, 0o755);
-
-  const hc = new Hc("/custom/hc", fakeHcLmk);
-  const addr1 = await hc.spawn({
-    name: "collide-name",
-    cwd: dir,
-    labels: { owner: "tg-bot3", harness: "agy" },
-    join: "G_OWNER",
-    readyFile: path.join(dir, "ready.json"),
-    session: "savedfp1",
-    deliver: "idle",
-    env: { AGY_PROMPT_FILE: "/tmp/p.md" },
-    argv: ["agy", "--dangerously-skip-permissions", "-i", "hi"],
-  });
-  assert.equal(addr1, "t99");
-
-  const addr2 = await hc.spawn({
-    name: "tg-10-1",
-    cwd: dir,
-    labels: { owner: "tg-bot3", harness: "pi" },
-    join: "G_OWNER",
-    readyFile: path.join(dir, "ready2.json"),
-    argv: ["pi", "--session-id", "u1"],
-  });
-  assert.equal(addr2, "t99");
-
-  const calls = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
-  assert.equal(calls.length, 3);
-  // First call included --name collide-name and failed; second call dropped --name and succeeded.
-  assert.ok(calls[0]!.includes("--name"));
-  assert.equal(calls[1]!.includes("--name"), false);
-  assert.deepEqual(calls[1]!.slice(0, 14), [
-    "--bg", "--json", "--no-parent", "--outlive-parent", "--no-notify",
-    "--cwd", dir, "--join", "G_OWNER", "--attach", "",
-    "--ready-file", path.join(dir, "ready.json"), "--deliver",
-  ]);
-  assert.equal(calls[1]![14], "idle");
-  assert.ok(calls[1]!.includes("--session"));
-  assert.equal(calls[1]![calls[1]!.indexOf("--session") + 1], "savedfp1");
-  assert.ok(calls[1]!.includes("--hc"));
-  assert.equal(calls[1]![calls[1]!.indexOf("--hc") + 1], "/custom/hc");
-  assert.deepEqual(calls[1]!.slice(calls[1]!.indexOf("--")), [
-    "--", "env", "AGY_PROMPT_FILE=/tmp/p.md", "agy", "--dangerously-skip-permissions", "-i", "hi",
-  ]);
-
-  // Third call had no env -> no "env" wrapper, default deliver="always", no --session.
-  assert.equal(calls[2]![calls[2]!.indexOf("--deliver") + 1], "always");
-  assert.equal(calls[2]!.includes("--session"), false);
-  assert.deepEqual(calls[2]!.slice(calls[2]!.indexOf("--")), ["--", "pi", "--session-id", "u1"]);
 });
 
 test("Hc.listLive normalizes string statuses and Hc.watchEvents parses snapshots, events, seq filtering, missed, reconnect, and clean close", async (t) => {
@@ -393,7 +318,7 @@ if (args[0] === "events") {
   );
   chmodSync(fakeHc, 0o755);
 
-  const hc = new Hc(fakeHc, "hc-lmk");
+  const hc = new Hc(fakeHc);
   const live = await hc.listLive({ owner: "tg-bot3", bot: "tg-bot" });
   assert.deepEqual(
     live.map((term) => ({ address: term.address, state: term.state, status: term.status })),
@@ -482,7 +407,7 @@ if (args[0] === "events") {
       seq: 7,
       terminal: "t9",
       type: "labels",
-      data: { labels: { where: "rf ap", lmk: "fp999" } },
+      data: { labels: { where: "rf ap", run: "run999" } },
     },
   }));
   setInterval(() => {}, 10_000);
@@ -491,7 +416,7 @@ if (args[0] === "events") {
   );
   chmodSync(fakeHc, 0o755);
 
-  const hc = new Hc(fakeHc, "hc-lmk");
+  const hc = new Hc(fakeHc);
   await hc.label("t9", { where: "tg:hc labels" });
   await hc.label("t_gone", { where: "tg:gone" }); // exit 3 ignored
 
@@ -515,7 +440,7 @@ if (args[0] === "events") {
     assert.equal(events[1].terminal.where, "rf ap");
     assert.equal(events[1].terminal.name, "worker");
   }
-  assert.deepEqual(events[2], { type: "labels", address: "t9", labels: { where: "rf ap", lmk: "fp999" } });
+  assert.deepEqual(events[2], { type: "labels", address: "t9", labels: { where: "rf ap", run: "run999" } });
 
   const calls = readFileSync(callsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
   assert.deepEqual(calls[0], ["label", "--json", "t9", "where=tg:hc labels"]);

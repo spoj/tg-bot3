@@ -84,6 +84,17 @@ test("send fills in the conversation, uploads local paths, and routes poll answe
   assert.deepEqual(answer.conversation, target);
 });
 
+test("raw methods without a payload do not receive chat parameters as an AbortSignal", async () => {
+  const { telegram } = setup();
+  telegram.bot.api.config.use(async (_prev, method, payload, signal) => {
+    assert.equal(method, "getMe");
+    assert.deepEqual(payload, {});
+    assert.equal(signal, undefined);
+    return { ok: true, result: {} } as any;
+  });
+  await telegram.send({ chat_id: 10 }, { method: "getMe" }, { raw: true });
+});
+
 test("update failures are logged without the token", async () => {
   const { telegram } = setup();
   const ctx = new Context({ update_id: 1 } as any, telegram.bot.api, telegram.bot.botInfo);

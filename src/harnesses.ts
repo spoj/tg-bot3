@@ -19,7 +19,6 @@ export type HarnessLaunchContext = {
   promptText: string;
   promptFile: string;
   agentsMdPath?: string;
-  bridgeSession: string;
   resumeId?: string;
   launchId: string;
   override?: HarnessOverride;
@@ -73,9 +72,7 @@ const agyPreset: HarnessPreset = {
     const bin = ctx.override?.bin ?? this.defaultBin;
     const extraArgs = ctx.override?.args ?? [];
     const promptRef = ctx.agentsMdPath ? `${ctx.promptFile} (includes ${ctx.agentsMdPath})` : ctx.promptFile;
-    const initPrompt = ctx.resumeId
-      ? `Session resumed for Telegram (${ctx.convKey}). Reply via \`lmk send --to ${ctx.bridgeSession} -\`. If instructions were not injected, read ${promptRef} and handle incoming [letmeknow] messages.`
-      : `Session started for Telegram (${ctx.convKey}, ${formatLaunchMarker(ctx.launchId)}). Reply via \`lmk send --to ${ctx.bridgeSession} -\`. If instructions were not injected, read ${promptRef} and wait for incoming [letmeknow] messages.`;
+    const initPrompt = `Telegram session ${ctx.convKey} (${formatLaunchMarker(ctx.launchId)}). Reply with \`"$TG" -\`. If instructions were not injected, read ${promptRef}. Wait for [Telegram] updates.`;
     return {
       argv: [
         bin,
@@ -85,7 +82,7 @@ const agyPreset: HarnessPreset = {
         "-i",
         initPrompt,
       ],
-      env: { AGY_PROMPT_FILE: ctx.promptFile },
+      env: { AGY_PROMPT_FILE: ctx.promptFile, AGY_CLI_OSC7501: "on" },
       resumeId: ctx.resumeId,
       discoverResumeId: !ctx.resumeId,
     };

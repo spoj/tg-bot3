@@ -30,7 +30,6 @@ export type TelegramOptions = {
   attachmentsDir: string;
   canReset: (target: Conversation, senderId: number) => boolean;
   onNew: (target: Conversation, harness?: string) => Promise<ResetResult | void> | ResetResult | void;
-  pollConversation?: (id: string) => Conversation | undefined;
 };
 
 function isDirected(message: Message, me: UserFromGetMe): boolean {
@@ -78,7 +77,7 @@ export class Telegram {
   private readonly token: string;
 
   constructor(options: TelegramOptions) {
-    const { token, timeline, allowedPath, attachmentsDir, onNew, pollConversation } = options;
+    const { token, timeline, allowedPath, attachmentsDir, onNew } = options;
     this.timeline = timeline;
     this.token = token;
     // grammY's default agent bypasses Node's environment proxy support.
@@ -131,7 +130,7 @@ export class Telegram {
       const type = updateType(ctx);
       const payload = (ctx.update as Record<string, any>)[type];
       if (type === "callback_query") void ctx.answerCallbackQuery().catch(() => {});
-      const target = this.conversationOf(ctx, type, payload) ?? (type === "poll_answer" ? pollConversation?.(payload.poll_id) : undefined);
+      const target = this.conversationOf(ctx, type, payload);
       if (!target) return;
       const meta: Record<string, boolean> = { allowed_sender: allowedSender(ctx) };
       const event: TimelineEvent = { type: `telegram.${type}`, conversation: target, update_id: ctx.update.update_id, payload, meta };
@@ -195,7 +194,9 @@ export class Telegram {
     if (typeof call !== "function") throw new Error(`Unknown Telegram Bot API method ${method}`);
     for (;;) {
       try {
-        const response = await call(params);
+        // grammY pre-binds the payload for methods such as getMe: their only
+        // remaining argument is an optional AbortSignal, not a params object.
+        const response = await (call.length === 1 ? call() : call(params));
         this.timeline.publish({
           type: "telegram.sent",
           conversation: conversation(target.chat_id, typeof params.message_thread_id === "number" ? params.message_thread_id : undefined),
