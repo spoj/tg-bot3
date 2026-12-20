@@ -192,6 +192,16 @@ test("shared owner chat restricts wake and /new; reactions, service updates and 
   assert.deepEqual(e.hc.killed, ["t1"]);
 });
 
+test("owner-only mode excludes other allowed chats and scheduled wakes", async t => {
+  const e = setup(t, { ownerOnly: true });
+  await e.say("hi", other);
+  await e.reset("claude", other);
+  assert.throws(() => e.timeline.publish({ type: "wake", conversation: other, message: "no" }), /Owner-only/);
+  assert.equal(e.hc.spawns.length, 0);
+  await e.say("hi", owner);
+  assert.equal(e.hc.spawns.length, 1);
+});
+
 test("reset is durable, replies to old messages follow the new topic agent, scheduled sends don't wake it", async t => {
   const e = setup(t);
   await e.say("first");
@@ -386,6 +396,20 @@ test("one-time migration retains managed history and queued inputs but never rou
   await e.update({ text: "@the_bot hi", entities: [{ type: "mention", offset: 0, length: 8 }] }, group);
   await e.drain();
   assert.equal(e.hc.spawns[2].labels.harness, "claude");
+});
+
+test("startup drains idle pre-upgrade terminals and retains the topic and session", async t => {
+  const e = setup(t, { reapIntervalMs: 60_000 }, [
+    { bind: owner, owned: true, harness: "pi", resumeId: "prior", hc: "old" },
+  ]);
+  e.hc.terminals.set("old", { address: "old", state: "live", status: { state: "done" },
+    labels: { owner: "tg-bot3", bot: "test", conv: "10:77", where: "tg:Notes" } });
+  await e.drain();
+  assert.deepEqual(e.hc.killed, ["old"]);
+  assert.equal(e.hc.spawns.length, 0);
+  await e.say("continue");
+  assert.equal(e.hc.spawns[0].argv[2], "prior");
+  assert.equal(e.hc.spawns[0].labels.where, "tg:Notes");
 });
 
 test("cutover never sends to the previous wrapper or resumes a busy session twice", async t => {

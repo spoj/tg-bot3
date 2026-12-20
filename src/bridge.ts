@@ -82,6 +82,7 @@ export class Bridge {
       this.reapTimer.unref();
     }
     for (const item of Object.values(this.state.pending)) this.schedule(item);
+    if (interval > 0) void this.reapIdle().catch(report);
   }
 
   async stop(): Promise<void> {
@@ -257,6 +258,9 @@ export class Bridge {
   private async retire(topic: Topic, term: HcTerminal | undefined, forget: boolean): Promise<boolean> {
     const session = topic.session!;
     if (term && !await this.hc.isReapable(term.address)) return false;
+    if (!topic.name && topic.conv.message_thread_id && term?.labels?.where) {
+      topic.name = normalizeTopicName(term.labels.where.replace(/^tg:\s*/i, ""));
+    }
     if (!forget) this.discover(session);
     if (term) {
       // Checking for children and discovering a transcript both take time.
@@ -270,7 +274,8 @@ export class Bridge {
   }
 
   async reapIdle(now = Date.now()): Promise<void> {
-    const due = (s: Session) => this.expired(s, now) || (s.hc && now - s.lastActiveMs >= (this.config.idleMs ?? 3_600_000));
+    const due = (s: Session) => this.expired(s, now)
+      || (s.hc && (s.legacy || now - s.lastActiveMs >= (this.config.idleMs ?? 3_600_000)));
     for (const topic of Object.values(this.state.topics)) {
       if (!this.started) break;
       if (!topic.session || !due(topic.session)) continue;
